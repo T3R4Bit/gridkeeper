@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>GridKeeper</title>
+  <rect width="256" height="256" rx="48" fill="#111827"/>
+  <rect x="64" y="44" width="56" height="30" rx="8" fill="#EF4444"/>
+  <rect x="136" y="72" width="56" height="30" rx="8" fill="#FFFFFF"/>
+  <rect x="64" y="100" width="56" height="30" rx="8" fill="#FFFFFF"/>
+  <rect x="136" y="128" width="56" height="30" rx="8" fill="#FFFFFF"/>
+  <rect x="64" y="156" width="56" height="30" rx="8" fill="#FFFFFF" opacity="0.55"/>
+  <rect x="136" y="184" width="56" height="30" rx="8" fill="#FFFFFF" opacity="0.55"/>
+</svg>

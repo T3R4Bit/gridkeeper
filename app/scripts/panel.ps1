@@ -1,0 +1,973 @@
+# GridKeeper - Assetto Corsa server control panel: Setup (track/cars/settings), Server (start/stop, players, session
+# controls, chat) and Logs. Launched by "GridKeeper.bat".
+
+# Startup log, so a launch that fails silently (hidden window) leaves a trace.
+$PanelLog = Join-Path (Split-Path -Parent $PSScriptRoot) 'server\logs\panel.log'
+function Write-PanelLog([string]$m) {
+    try { Add-Content -LiteralPath $PanelLog -Value ('{0:yyyy-MM-dd HH:mm:ss} {1}' -f (Get-Date), $m) } catch { }
+}
+trap {
+    Write-PanelLog "FATAL: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"
+    try { [void][System.Windows.Forms.MessageBox]::Show("GridKeeper could not start:`n`n$($_.Exception.Message)`n`nDetails: $PanelLog", 'GridKeeper') } catch { }
+    break
+}
+Write-PanelLog "panel starting (pid $PID)"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+. "$PSScriptRoot\common.ps1"
+[System.Windows.Forms.Application]::EnableVisualStyles()
+
+function Show-Msg([string]$Text, [string]$Icon = 'Information', [string]$Buttons = 'OK') {
+    return [System.Windows.Forms.MessageBox]::Show($Text, 'GridKeeper', $Buttons, $Icon)
+}
+
+# ---- Content Manager-style search:  words  key:value  key>number  -negated  "quoted value"
+$script:QueryKeys = @{
+    name = 'name'; n = 'name'; id = 'id'; layout = 'layout'
+    brand = 'brand'; b = 'brand'; class = 'class'; c = 'class'
+    tag = 'tag'; tags = 'tag'; t = 'tag'; country = 'country'; city = 'city'; author = 'author'; by = 'author'
+    mod = 'mod'; kunos = 'kunos'
+    year = 'year'; y = 'year'; bhp = 'bhp'; hp = 'bhp'; power = 'bhp'; weight = 'weight'; kg = 'weight'; w = 'weight'
+    speed = 'speed'; topspeed = 'speed'; pits = 'pits'; pitboxes = 'pits'; length = 'length'; len = 'length'; km = 'length'
+}
+
+function ConvertFrom-Query([string]$Text) {
+    $out = New-Object System.Collections.ArrayList
+    foreach ($m in [regex]::Matches($Text, '(-?)(?:([A-Za-z]+)\s*(>=|<=|:|>|<|=)\s*)?("[^"]*"|\S+)')) {
+        $val = $m.Groups[4].Value.Trim('"').ToLower()
+        if (-not $val) { continue }
+        [void]$out.Add(@{ Neg = ($m.Groups[1].Value -eq '-'); Key = $m.Groups[2].Value.ToLower(); Op = $m.Groups[3].Value; Val = $val })
+    }
+    return , $out
+}
+
+function Test-QueryPart($Item, $Q) {
+    if (-not $Q.Key) { return $Item.Search.Contains($Q.Val) }
+    $k = $script:QueryKeys[$Q.Key]
+    if (-not $k) { return $Item.Search.Contains("$($Q.Key)$($Q.Op)$($Q.Val)") }   # unknown key: treat as a word
+    if ($k -eq 'mod' -or $k -eq 'kunos') {
+        $yes = $Q.Val -in 'yes', 'y', 'true', '1', 'on'
+        $isMod = [bool]$Item.IsMod
+        if ($k -eq 'kunos') { $isMod = -not $isMod }
+        return ($isMod -eq $yes)
+    }
+    if ($Item.Num.ContainsKey($k)) {
+        $n = $Item.Num[$k]
+        $v = ConvertTo-Number $Q.Val
+        if ($null -eq $n -or $null -eq $v) { return $false }
+        switch ($Q.Op) {
+            '>'  { return $n -gt $v }
+            '<'  { return $n -lt $v }
+            '>=' { return $n -ge $v }
+            '<=' { return $n -le $v }
+            default { return [Math]::Abs($n - $v) -lt 0.001 }
+        }
+    }
+    if ($Item.Text.ContainsKey($k)) {
+        $t = $Item.Text[$k]
+        if ($Q.Op -eq '=') { if ($k -eq 'tag') { return ("|$t|").Contains("|$($Q.Val)|") }; return $t -eq $Q.Val }
+        return $t.Contains($Q.Val)
+    }
+    return $false
+}
+
+function Test-Query($Item, $Query) {
+    foreach ($q in $Query) {
+        $ok = Test-QueryPart $Item $q
+        if ($q.Neg) { $ok = -not $ok }
+        if (-not $ok) { return $false }
+    }
+    return $true
+}
+
+function New-Choice([string]$Label, $Values) {
+    # Dropdown entries "Value (count)" sorted by name, first entry = no filter.
+    $list = New-Object System.Collections.ArrayList
+    [void]$list.Add(@{ Text = $Label; Val = $null })
+    foreach ($g in ($Values | Where-Object { $_ } | Group-Object { $_.ToLower() } | Sort-Object Name)) {
+        [void]$list.Add(@{ Text = "$($g.Group[0])  ($($g.Count))"; Val = $g.Name })
+    }
+    return , $list
+}
+
+$SearchHelp = @"
+Search works like Content Manager's filters. Combine as many as you like:
+
+  bmw e30            words: match name, id, brand, class, tags, country, author
+  brand:bmw          brand contains "bmw"   (also b:)
+  class:drift        class                  (also c:)
+  tag:rwd            any tag contains       (tag=rwd for an exact tag)
+  country:japan      country / city / author / layout / id / name
+  bhp>300  bhp<200   power        weight<1100   speed>250   year>=1990
+  pits>=20           track pit boxes (max players)
+  length>5           track length in km
+  mod:no             only stock Kunos content   (mod:yes for mods only)
+  -tag:traffic       a minus in front excludes matches
+  "street drift"     quotes keep spaces together
+
+Examples:
+  class:street bhp<250 -tag:traffic
+  tag:touge country:japan
+"@
+
+function Read-Tail([string]$Path, [int]$MaxBytes = 400000) {
+    $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        $len = $fs.Length
+        $start = [Math]::Max(0, $len - $MaxBytes)
+        [void]$fs.Seek($start, [IO.SeekOrigin]::Begin)
+        $buf = New-Object byte[] ([int]($len - $start))
+        $n = $fs.Read($buf, 0, $buf.Length)
+        $txt = [Text.Encoding]::UTF8.GetString($buf, 0, $n)
+    } finally { $fs.Close() }
+    if ($start -gt 0) { $i = $txt.IndexOf("`n"); if ($i -ge 0) { $txt = $txt.Substring($i + 1) } }
+    return $txt
+}
+
+try {
+    $s = Get-Settings
+
+    # ---- loading splash (reading ~500 cars takes a couple of seconds)
+    $splash = New-Object System.Windows.Forms.Form
+    $splash.Text = 'GridKeeper'
+    $splash.ClientSize = New-Object System.Drawing.Size(300, 60)
+    $splash.StartPosition = 'CenterScreen'
+    $splash.FormBorderStyle = 'FixedToolWindow'
+    $splash.ControlBox = $false
+    $sl = New-Object System.Windows.Forms.Label
+    $sl.Text = 'GridKeeper - loading your cars and tracks...'
+    $sl.AutoSize = $true
+    $sl.Location = New-Object System.Drawing.Point(20, 20)
+    $splash.Controls.Add($sl)
+    $splash.Show(); $splash.Refresh()
+
+    $kunos = Get-KunosIds $s.acPath
+
+    $rawTracks = @(Get-AcTracks $s.acPath)
+    $nameCount = @{}
+    foreach ($t in $rawTracks) { $nameCount[$t.Name] = 1 + [int]$nameCount[$t.Name] }
+    $script:allTracks = @(@(foreach ($t in $rawTracks) {
+        $isMod = -not $kunos.Contains($t.Id)
+        $disp = $t.Name
+        # Only add the folder/layout id when two entries would otherwise look identical.
+        if ($nameCount[$t.Name] -gt 1) { $disp += "  ($($t.Id)$(if ($t.Layout) { '/' + $t.Layout }))" }
+        if ($t.Pitboxes -gt 0) { $disp += "  - $($t.Pitboxes) pits" }
+        if ($isMod) { $disp += '   [mod]' }
+        $text = @{
+            name = $t.Name.ToLower(); id = $t.Id.ToLower(); layout = "$($t.Layout)".ToLower()
+            country = "$($t.Country)".ToLower(); city = "$($t.City)".ToLower(); author = "$($t.Author)".ToLower()
+            tag = (@($t.Tags) -join '|').ToLower()
+        }
+        [pscustomobject]@{
+            Info = $t; Key = "$($t.Id)|$($t.Layout)"; Display = $disp; IsMod = $isMod
+            Text = $text; Num = @{ pits = $(if ($t.Pitboxes -gt 0) { [double]$t.Pitboxes }); length = $t.LengthKm; year = $t.Year }
+            Search = (@($text.Values) -join ' ')
+        }
+    }) | Sort-Object Display)
+
+    $script:allCars = @(@(foreach ($c in Get-AcCars $s.acPath) {
+        $isMod = -not $kunos.Contains($c.Id)
+        $disp = $c.Name
+        if ($isMod) { $disp += '   [mod]' }
+        $text = @{
+            name = $c.Name.ToLower(); id = $c.Id.ToLower(); brand = "$($c.Brand)".ToLower(); class = "$($c.Class)".ToLower()
+            country = "$($c.Country)".ToLower(); author = "$($c.Author)".ToLower(); tag = (@($c.Tags) -join '|').ToLower()
+        }
+        [pscustomobject]@{
+            Id = $c.Id; Name = $c.Name; Display = $disp; IsMod = $isMod; Info = $c
+            Text = $text; Num = @{ year = $c.Year; bhp = $c.Bhp; weight = $c.Weight; speed = $c.TopSpeed }
+            Search = (@($text.Values) -join ' ')
+        }
+    }) | Sort-Object Display)
+
+    $script:carsById = @{}
+    foreach ($c in $script:allCars) { $script:carsById[$c.Id] = $c }
+    $script:tracksByKey = @{}
+    foreach ($t in $script:allTracks) { $script:tracksByKey[$t.Key] = $t }
+
+    $script:selTrackKey = "$($s.track)|$($s.layout)"
+    if (-not $script:tracksByKey.ContainsKey($script:selTrackKey)) { $script:selTrackKey = $null }
+    $script:checked = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($id in $s.cars) { if ($script:carsById.ContainsKey($id) -and -not $script:checked.Contains($id)) { $script:checked.Add($id) } }
+
+    $ip = Get-JoinAddress $s
+    $joinAddr = if ($ip) { "$($ip):$($s.httpPort)" } else { '' }
+    $splash.Close()
+
+    # ---- main window + tabs
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = 'GridKeeper  -  Assetto Corsa server'
+    $iconPath = Join-Path $Root 'branding\gridkeeper.ico'
+    if (Test-Path -LiteralPath $iconPath) { $form.Icon = New-Object System.Drawing.Icon($iconPath) }
+    $form.ClientSize = New-Object System.Drawing.Size(1012, 662)
+    $form.StartPosition = 'CenterScreen'
+    $form.FormBorderStyle = 'FixedSingle'
+    $form.MaximizeBox = $false
+    $form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+    $bold = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Bold)
+    $gray = [System.Drawing.Color]::Gray
+    $green = [System.Drawing.Color]::DarkGreen
+
+    $tabs = New-Object System.Windows.Forms.TabControl
+    $tabs.Dock = 'Fill'
+    $form.Controls.Add($tabs)
+    $pgServer = New-Object System.Windows.Forms.TabPage; $pgServer.Text = '  Server  '
+    $pgSetup  = New-Object System.Windows.Forms.TabPage; $pgSetup.Text  = '  Track, cars & settings  '
+    $pgLogs   = New-Object System.Windows.Forms.TabPage; $pgLogs.Text   = '  Logs  '
+    $pgStart  = New-Object System.Windows.Forms.TabPage; $pgStart.Text  = '  Getting started & invite  '
+    $tabs.TabPages.AddRange(@($pgServer, $pgStart, $pgSetup, $pgLogs))
+    $btnStartCopyInvite = $null; $btnStartCopyAddr = $null
+
+    $script:parent = $pgSetup
+    function Add-Ctl([string]$Type, [int]$X, [int]$Y, [int]$W, [int]$H, [string]$Text) {
+        $c = New-Object "System.Windows.Forms.$Type"
+        $c.Location = New-Object System.Drawing.Point($X, $Y)
+        $c.Size = New-Object System.Drawing.Size($W, $H)
+        if ($Text) { $c.Text = $Text }
+        $script:parent.Controls.Add($c)
+        return $c
+    }
+
+    # =================================================================== SETUP TAB
+    # Track column
+    $h1 = Add-Ctl Label 8 10 380 22 '1. Pick a track'; $h1.Font = $bold
+    [void](Add-Ctl Label 8 39 56 20 'Search:')
+    $trackSearch = Add-Ctl TextBox 66 36 290 24
+    $btnTrackHelp = Add-Ctl Button 360 35 28 26 '?'
+    $cmbCountry = Add-Ctl ComboBox 8 66 188 24; $cmbCountry.DropDownStyle = 'DropDownList'
+    $cmbTrackTag = Add-Ctl ComboBox 200 66 188 24; $cmbTrackTag.DropDownStyle = 'DropDownList'
+    $trackList = Add-Ctl ListBox 8 96 380 410
+    $trackList.IntegralHeight = $false
+    $lblTrack = Add-Ctl Label 8 510 380 38 ''
+    $lblTrack.ForeColor = [System.Drawing.Color]::DarkSlateGray
+
+    # Car column
+    $h2 = Add-Ctl Label 400 10 340 22 '2. Tick one or more cars'; $h2.Font = $bold
+    [void](Add-Ctl Label 400 39 56 20 'Search:')
+    $carSearch = Add-Ctl TextBox 458 36 250 24
+    $btnCarHelp = Add-Ctl Button 712 35 28 26 '?'
+    $cmbBrand = Add-Ctl ComboBox 400 66 168 24; $cmbBrand.DropDownStyle = 'DropDownList'
+    $cmbClass = Add-Ctl ComboBox 572 66 168 24; $cmbClass.DropDownStyle = 'DropDownList'
+    $carList = Add-Ctl CheckedListBox 400 96 340 370
+    $lblCarInfo = Add-Ctl Label 400 469 340 18 ''
+    $lblCarInfo.AutoEllipsis = $true
+    $lblCarInfo.ForeColor = [System.Drawing.Color]::SteelBlue
+    $carList.CheckOnClick = $true
+    $carList.IntegralHeight = $false
+    $lblSel = Add-Ctl Label 400 490 250 36 ''
+    $lblSel.AutoEllipsis = $true
+    $lblSel.ForeColor = [System.Drawing.Color]::DarkSlateGray
+    $btnUntick = Add-Ctl Button 660 488 80 26 'Untick all'
+    $chkOnlyTicked = Add-Ctl CheckBox 400 528 200 22 'Show only ticked cars'
+
+    # Settings column
+    $h = Add-Ctl Label 756 10 228 22 '3. Settings'; $h.Font = $bold
+    $y = 38
+    [void](Add-Ctl Label 756 $y 228 18 'Server name'); $txtName = Add-Ctl TextBox 756 ($y + 18) 228 24 $s.serverName; $y += 50
+    [void](Add-Ctl Label 756 $y 228 18 'Password (leave blank for none)'); $txtPw = Add-Ctl TextBox 756 ($y + 18) 228 24 $s.password; $y += 50
+    [void](Add-Ctl Label 756 $y 228 18 'Max players')
+    $numMax = Add-Ctl NumericUpDown 756 ($y + 18) 80 24; $numMax.Minimum = 1; $numMax.Maximum = 64; $numMax.Value = [Math]::Min(64, [Math]::Max(1, [int]$s.maxClients)); $y += 50
+    [void](Add-Ctl Label 756 $y 228 18 'Mode')
+    $cmbMode = Add-Ctl ComboBox 756 ($y + 18) 228 24; $cmbMode.DropDownStyle = 'DropDownList'
+    foreach ($m in $Modes) { [void]$cmbMode.Items.Add($m) }; $y += 50
+    [void](Add-Ctl Label 756 $y 228 18 'Race laps')
+    $numLaps = Add-Ctl NumericUpDown 756 ($y + 18) 80 24; $numLaps.Minimum = 1; $numLaps.Maximum = 200; $numLaps.Value = [Math]::Min(200, [Math]::Max(1, [int]$s.raceLaps)); $y += 50
+    [void](Add-Ctl Label 756 $y 228 18 'Time of day')
+    $cmbTime = Add-Ctl ComboBox 756 ($y + 18) 228 24; $cmbTime.DropDownStyle = 'DropDownList'
+    foreach ($k in $TimeOfDayAngles.Keys) { [void]$cmbTime.Items.Add($k) }; $y += 50
+    [void](Add-Ctl Label 756 $y 228 18 'Weather')
+    $cmbWeather = Add-Ctl ComboBox 756 ($y + 18) 228 24; $cmbWeather.DropDownStyle = 'DropDownList'
+    foreach ($w in Get-WeatherList $s.acPath) { [void]$cmbWeather.Items.Add($w) }; $y += 50
+    [void](Add-Ctl Label 756 $y 228 18 'Damage %  (0 = off)')
+    $numDmg = Add-Ctl NumericUpDown 756 ($y + 18) 80 24; $numDmg.Minimum = 0; $numDmg.Maximum = 100; $numDmg.Value = [Math]::Min(100, [Math]::Max(0, [int]$s.damage)); $y += 50
+    [void](Add-Ctl Label 756 $y 228 18 'Race incident limit  (0 = off)')
+    $numInc = Add-Ctl NumericUpDown 756 ($y + 18) 80 24; $numInc.Minimum = 0; $numInc.Maximum = 99; $numInc.Value = [Math]::Min(99, [Math]::Max(0, [int]$s.raceIncidentLimit)); $y += 46
+
+    $cmbMode.SelectedItem = $s.mode; if ($cmbMode.SelectedIndex -lt 0) { $cmbMode.SelectedIndex = 0 }
+    $cmbTime.SelectedItem = $s.timeOfDay; if ($cmbTime.SelectedIndex -lt 0) { $cmbTime.SelectedIndex = 2 }
+    $cmbWeather.SelectedItem = $s.weather; if ($cmbWeather.SelectedIndex -lt 0) { $cmbWeather.SelectedIndex = 0 }
+
+    $lblHint = Add-Ctl Label 756 ($y + 4) 228 40 'Sol weathers (sol_...) need the Sol mod on every player''s PC.'
+    $lblHint.ForeColor = $gray
+
+    $chkStock = Add-Ctl CheckBox 8 560 600 22 'Only show stock (Kunos) content, so friends won''t need any mods'
+    $lblSetupNote = Add-Ctl Label 8 590 600 22 'If the server is running, Save asks before restarting it.'
+    $lblSetupNote.ForeColor = $gray
+    $btnExportLinux = Add-Ctl Button 688 580 168 34 'Export Linux pack...'
+    $btnExportLinux.add_Click({
+        $dlg = New-Object System.Windows.Forms.SaveFileDialog
+        $dlg.Title = 'Save the GridKeeper Linux pack'
+        $dlg.FileName = 'gridkeeper-linux-pack.tar.gz'
+        $dlg.Filter = 'GridKeeper Linux pack (*.tar.gz)|*.tar.gz'
+        $dlg.InitialDirectory = [Environment]::GetFolderPath('MyDocuments')
+        if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+        $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
+        try {
+            $r = Export-LinuxPack (Get-Settings) $dlg.FileName
+            [void](Show-Msg ("Linux pack saved ({0} MB): {1}`n`n{2} track layouts and {3} cars, plus your current settings.`n`nCopy it to the Linux machine and run:`n  ./install.sh {4}`n`nIt contains your admin password and settings: don't share it publicly." -f $r.SizeMB, $r.File, $r.Tracks, $r.Cars, (Split-Path -Leaf $r.File)))
+        } catch { [void](Show-Msg "Export failed: $($_.Exception.Message)" 'Error') }
+        finally { $form.Cursor = [System.Windows.Forms.Cursors]::Default }
+    })
+    $btnSave = Add-Ctl Button 864 580 120 34 'Save'
+    $btnSave.Font = $bold
+
+    function Update-TrackLabel {
+        if (-not $script:selTrackKey) { $lblTrack.Text = 'No track selected.'; return }
+        $t = $script:tracksByKey[$script:selTrackKey].Info
+        $id = $t.Id; if ($t.Layout) { $id += " / $($t.Layout)" }
+        $pits = if ($t.Pitboxes -gt 0) { "$($t.Pitboxes) pit boxes (max players)" } else { 'pit boxes unknown' }
+        $more = @()
+        if ($t.Country) { $more += $t.Country }
+        if ($t.LengthKm) { $more += "$($t.LengthKm) km" }
+        $lblTrack.Text = "Selected: $($t.Name)`n$id  -  $pits$(if ($more) { '  -  ' + ($more -join ', ') })"
+    }
+
+    function Get-CarSummary($c) {
+        $i = $c.Info
+        $bits = @()
+        if ($i.Brand) { $bits += $i.Brand }
+        if ($i.Class) { $bits += $i.Class }
+        if ($i.Year) { $bits += [string]$i.Year }
+        if ($i.Bhp) { $bits += "$($i.Bhp) bhp" }
+        if ($i.Weight) { $bits += "$($i.Weight) kg" }
+        return ($bits -join '  |  ')
+    }
+
+    function Update-SelLabel {
+        $names = @($script:checked | ForEach-Object { $script:carsById[$_].Name })
+        $line1 = if ($names.Count -eq 0) { 'No cars ticked yet.' } else { "$($names.Count) ticked: " + ($names -join ', ') }
+        $lblCarInfo.Text = if ($carList.SelectedIndex -ge 0) { Get-CarSummary $script:visCars[$carList.SelectedIndex] } else { '' }
+        $lblSel.Text = $line1
+    }
+
+    function Fill-Choice($Combo, $Choices) {
+        $Combo.Tag = $Choices
+        $Combo.Items.Clear()
+        foreach ($ch in $Choices) { [void]$Combo.Items.Add($ch.Text) }
+        $Combo.SelectedIndex = 0
+    }
+    function Get-ChoiceVal($Combo) { if ($Combo.SelectedIndex -le 0) { return $null }; return $Combo.Tag[$Combo.SelectedIndex].Val }
+
+    Fill-Choice $cmbCountry (New-Choice 'All countries' @($script:allTracks | ForEach-Object { $_.Info.Country }))
+    Fill-Choice $cmbTrackTag (New-Choice 'All track tags' @($script:allTracks | ForEach-Object { $_.Info.Tags }))
+    Fill-Choice $cmbBrand (New-Choice 'All brands' @($script:allCars | ForEach-Object { $_.Info.Brand }))
+    Fill-Choice $cmbClass (New-Choice 'All classes' @($script:allCars | ForEach-Object { $_.Info.Class }))
+
+    function Update-TrackList {
+        $q = ConvertFrom-Query $trackSearch.Text
+        $country = Get-ChoiceVal $cmbCountry
+        $tag = Get-ChoiceVal $cmbTrackTag
+        $trackList.BeginUpdate()
+        $trackList.Items.Clear()
+        $script:visTracks = New-Object System.Collections.ArrayList
+        $sel = -1
+        foreach ($t in $script:allTracks) {
+            if ($chkStock.Checked -and $t.IsMod) { continue }
+            if ($country -and $t.Text.country -ne $country) { continue }
+            if ($tag -and -not ("|$($t.Text.tag)|").Contains("|$tag|")) { continue }
+            if (-not (Test-Query $t $q)) { continue }
+            $i = $trackList.Items.Add($t.Display)
+            [void]$script:visTracks.Add($t)
+            if ($t.Key -eq $script:selTrackKey) { $sel = $i }
+        }
+        $trackList.EndUpdate()
+        $trackList.SelectedIndex = $sel
+        $h1.Text = "1. Pick a track   ($($trackList.Items.Count) of $($script:allTracks.Count))"
+    }
+
+    function Update-CarList {
+        $q = ConvertFrom-Query $carSearch.Text
+        $brand = Get-ChoiceVal $cmbBrand
+        $class = Get-ChoiceVal $cmbClass
+        $script:loadingCars = $true
+        $carList.BeginUpdate()
+        $carList.Items.Clear()
+        $script:visCars = New-Object System.Collections.ArrayList
+        foreach ($c in $script:allCars) {
+            $ticked = $script:checked.Contains($c.Id)
+            if ($chkOnlyTicked.Checked -and -not $ticked) { continue }
+            if (-not $chkOnlyTicked.Checked) {
+                if ($chkStock.Checked -and $c.IsMod) { continue }
+                if ($brand -and $c.Text.brand -ne $brand) { continue }
+                if ($class -and $c.Text.class -ne $class) { continue }
+                if (-not (Test-Query $c $q)) { continue }
+            }
+            [void]$carList.Items.Add($c.Display, $ticked)
+            [void]$script:visCars.Add($c)
+        }
+        $carList.EndUpdate()
+        $script:loadingCars = $false
+        $h2.Text = "2. Tick one or more cars   ($($carList.Items.Count) of $($script:allCars.Count))"
+        Update-SelLabel
+    }
+
+    $trackList.add_SelectedIndexChanged({
+        if ($trackList.SelectedIndex -ge 0) {
+            $script:selTrackKey = $script:visTracks[$trackList.SelectedIndex].Key
+            Update-TrackLabel
+        }
+    })
+    $carList.add_ItemCheck({
+        param($sender, $e)
+        if ($script:loadingCars) { return }
+        $id = $script:visCars[$e.Index].Id
+        if ($e.NewValue -eq [System.Windows.Forms.CheckState]::Checked) {
+            if (-not $script:checked.Contains($id)) { $script:checked.Add($id) }
+        } else {
+            [void]$script:checked.Remove($id)
+        }
+        Update-SelLabel
+    })
+    $trackSearch.add_TextChanged({ Update-TrackList })
+    $carSearch.add_TextChanged({ Update-CarList })
+    $chkOnlyTicked.add_CheckedChanged({ Update-CarList })
+    $chkStock.add_CheckedChanged({ Update-TrackList; Update-CarList })
+    $btnUntick.add_Click({ $script:checked.Clear(); Update-CarList })
+    $cmbCountry.add_SelectedIndexChanged({ Update-TrackList })
+    $cmbTrackTag.add_SelectedIndexChanged({ Update-TrackList })
+    $cmbBrand.add_SelectedIndexChanged({ Update-CarList })
+    $cmbClass.add_SelectedIndexChanged({ Update-CarList })
+    $carList.add_SelectedIndexChanged({ Update-SelLabel })
+    $btnTrackHelp.add_Click({ [void](Show-Msg $SearchHelp) })
+    $btnCarHelp.add_Click({ [void](Show-Msg $SearchHelp) })
+    $tip = New-Object System.Windows.Forms.ToolTip
+    $tip.SetToolTip($trackSearch, 'Try: tag:drift   country:japan   pits>=20   length>5   mod:no   (click ? for more)')
+    $tip.SetToolTip($carSearch, 'Try: brand:bmw   class:drift   bhp>300   weight<1100   tag:rwd   -tag:traffic   (click ? for more)')
+
+    # =================================================================== SERVER TAB
+    $script:parent = $pgServer
+    $lblBig = Add-Ctl Label 12 12 400 34 'STOPPED'
+    $lblBig.Font = New-Object System.Drawing.Font('Segoe UI', 18, [System.Drawing.FontStyle]::Bold)
+    $lblInfo = Add-Ctl Label 12 52 600 60 ''
+    $btnPower = Add-Ctl Button 640 14 228 36 'Start server'
+    $btnRestart = Add-Ctl Button 876 14 110 36 'Restart'
+    foreach ($b in $btnPower, $btnRestart) { $b.Font = $bold }
+
+    # ---- Join address bar (the main IP, always visible, one click to copy)
+    $pnlAddr = Add-Ctl Panel 12 104 974 48
+    $pnlAddr.BorderStyle = 'FixedSingle'
+    $pnlAddr.BackColor = [System.Drawing.Color]::FromArgb(236, 244, 255)
+    $script:parent = $pnlAddr
+    $lblAddrCap = Add-Ctl Label 10 15 118 20 'Friends join at:'
+    $lblAddr = Add-Ctl Label 128 7 330 32 ''
+    $lblAddr.Font = New-Object System.Drawing.Font('Consolas', 16, [System.Drawing.FontStyle]::Bold)
+    $btnCopyAddr = Add-Ctl Button 462 8 126 30 'Copy address'
+    $btnCopyAddr.Font = $bold
+    $btnCopyInvite = Add-Ctl Button 594 8 170 30 'Copy invite message'
+    $btnGuide = Add-Ctl Button 770 8 192 30 'Setup && invite guide  >'
+    foreach ($b in $btnCopyAddr, $btnCopyInvite, $btnGuide) { $b.BackColor = [System.Drawing.SystemColors]::Control }
+    $script:parent = $pgServer
+    $tip.SetToolTip($btnCopyAddr, 'Copies the address friends paste into Content Manager (Drive > Online > +)')
+    $tip.SetToolTip($btnCopyInvite, 'Copies a ready-to-send message: address, track, cars, setup steps and links')
+
+    $script:joinAddr = $joinAddr
+    $script:addrCheckedAt = Get-Date
+    $script:copiedAt = $null
+
+    function Update-JoinAddress([switch]$Force) {
+        if ($Force -or ((Get-Date) - $script:addrCheckedAt).TotalSeconds -ge 15) {
+            $script:addrCheckedAt = Get-Date
+            $cur = Get-Settings
+            $a = Get-JoinAddress $cur
+            $script:joinAddr = if ($a) { "$($a):$($cur.httpPort)" } else { '' }
+        }
+        if ($script:joinAddr) {
+            $lblAddr.Text = $script:joinAddr; $lblAddr.ForeColor = $green
+            $btnCopyAddr.Enabled = $true
+        } else {
+            $lblAddr.Text = 'Tailscale not connected'; $lblAddr.ForeColor = [System.Drawing.Color]::DarkRed
+            $btnCopyAddr.Enabled = $false
+        }
+        if ($script:copiedAt -and ((Get-Date) - $script:copiedAt).TotalSeconds -ge 2) {
+            $script:copiedAt = $null
+            $btnCopyAddr.Text = 'Copy address'; $btnCopyInvite.Text = 'Copy invite message'
+            if ($btnStartCopyInvite) { $btnStartCopyInvite.Text = 'Copy invite message'; $btnStartCopyAddr.Text = 'Copy address only'; $btnCopyRules.Text = 'Copy access rules' }
+        }
+    }
+
+    function Copy-Text([string]$Text, $Button) {
+        if (-not $Text) { return }
+        [System.Windows.Forms.Clipboard]::SetText($Text)
+        $Button.Text = 'Copied!'
+        $script:copiedAt = Get-Date
+    }
+
+    $h = Add-Ctl Label 12 158 300 22 'Players online'; $h.Font = $bold
+    $lvPlayers = Add-Ctl ListView 12 182 600 380
+    $lvPlayers.View = 'Details'; $lvPlayers.FullRowSelect = $true; $lvPlayers.MultiSelect = $false; $lvPlayers.HideSelection = $false
+    [void]$lvPlayers.Columns.Add('Driver', 190)
+    [void]$lvPlayers.Columns.Add('Car', 230)
+    [void]$lvPlayers.Columns.Add('Incidents', 75)
+    [void]$lvPlayers.Columns.Add('Best lap', 80)
+    $btnKick = Add-Ctl Button 12 568 160 30 'Kick selected player'
+    $lblPlayersNote = Add-Ctl Label 182 574 430 22 ''
+    $lblPlayersNote.ForeColor = $gray
+
+    # ---- Session selector: pick one, then Confirm. Nothing changes until Confirm.
+    $h = Add-Ctl Label 640 158 120 22 'Session'; $h.Font = $bold
+    $lblLive = Add-Ctl Label 760 160 226 20 ''
+    $lblLive.TextAlign = 'MiddleRight'
+    $lblLive.Font = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
+
+    $pnlSess = Add-Ctl Panel 640 184 346 108
+    $script:parent = $pnlSess
+    $script:sessOptions = [ordered]@{
+        practice = @{ Label = 'Practice';   Cmd = '!practice'; X = 0;   Y = 0;  W = 170 }
+        hotlap   = @{ Label = 'Hotlap';     Cmd = '!hotlap';   X = 176; Y = 0;  W = 170 }
+        qual     = @{ Label = 'Qualifying'; Cmd = '!qual';     X = 0;   Y = 38; W = 170 }
+        race     = @{ Label = 'Race';       Cmd = '!race';     X = 176; Y = 38; W = 170 }
+        restart  = @{ Label = 'Restart current session'; Cmd = '!restart'; X = 0; Y = 76; W = 346 }
+    }
+    $script:sessRadios = @{}
+    foreach ($k in $script:sessOptions.Keys) {
+        $o = $script:sessOptions[$k]
+        $rb = Add-Ctl RadioButton $o.X $o.Y $o.W ($(if ($k -eq 'restart') { 30 } else { 32 })) $o.Label
+        $rb.Appearance = 'Button'; $rb.TextAlign = 'MiddleCenter'; $rb.FlatStyle = 'Flat'
+        $rb.FlatAppearance.BorderColor = [System.Drawing.Color]::Silver
+        $rb.FlatAppearance.CheckedBackColor = [System.Drawing.Color]::FromArgb(255, 214, 153)
+        $rb.Tag = $k
+        $script:sessRadios[$k] = $rb
+    }
+    $script:parent = $pgServer
+    $lblPending = Add-Ctl Label 640 296 346 20 ''
+    $btnConfirmSess = Add-Ctl Button 640 318 250 38 'Confirm'
+    $btnConfirmSess.Font = $bold; $btnConfirmSess.FlatStyle = 'Flat'
+    $btnCancelSess = Add-Ctl Button 896 318 90 38 'Cancel'
+    $script:pendingSess = $null
+    $script:switching = $null      # @{ Key; Until } while a confirmed change is going through
+
+    [void](Add-Ctl Label 640 372 220 22 'Incident limit now (0 = off):')
+    $numLiveLimit = Add-Ctl NumericUpDown 862 370 54 24; $numLiveLimit.Minimum = 0; $numLiveLimit.Maximum = 99; $numLiveLimit.Value = [Math]::Min(99, [int]$s.raceIncidentLimit)
+    $btnSetLimit = Add-Ctl Button 924 368 62 28 'Set'
+
+    $h = Add-Ctl Label 640 410 346 22 'Message everyone in chat'; $h.Font = $bold
+    $txtSay = Add-Ctl TextBox 640 436 276 24
+    $btnSay = Add-Ctl Button 924 434 62 28 'Send'
+    $lblSessNote = Add-Ctl Label 640 470 346 60 'Pick a session, then Confirm. Players stay connected and are moved to the new session. Replies show in Logs > Chat plugin.'
+    $lblSessNote.ForeColor = $gray
+
+    $sessionButtons = @($btnSetLimit, $btnSay, $btnKick)
+
+    function Get-LiveSessionKey($st) {
+        if (-not $st) { return $null }
+        switch ([int]$st.sessionType) { 1 { if ($st.hotlap) { 'hotlap' } else { 'practice' } } 2 { 'qual' } 3 { 'race' } default { $null } }
+    }
+
+    function Clear-SessionPick {
+        $script:pendingSess = $null
+        $script:suppressSess = $true
+        foreach ($rb in $script:sessRadios.Values) { $rb.Checked = $false }
+        $script:suppressSess = $false
+    }
+
+    function Update-SessionUI($st) {
+        $live = Get-LiveSessionKey $st
+        $ok = [bool]$st
+        if ($script:switching) {
+            $arrived = ($script:switching.Key -ne 'restart') -and ($live -eq $script:switching.Key)
+            if ($arrived -or (Get-Date) -gt $script:switching.Until) { $script:switching = $null }
+        }
+        if ($script:pendingSess -and $script:pendingSess -eq $live) { Clear-SessionPick }
+
+        $liveColor = [System.Drawing.Color]::FromArgb(198, 239, 206)
+        foreach ($k in $script:sessRadios.Keys) {
+            $rb = $script:sessRadios[$k]
+            $rb.Enabled = $ok -and -not $script:switching
+            $txt = $script:sessOptions[$k].Label
+            if ($k -eq $live) { $txt = "$txt   [ LIVE ]"; $rb.BackColor = $liveColor; $rb.Font = $bold }
+            else { $rb.BackColor = [System.Drawing.SystemColors]::Control; $rb.Font = $form.Font }
+            if ($rb.Text -ne $txt) { $rb.Text = $txt }
+        }
+
+        if (-not $ok) {
+            $lblLive.Text = ''; $lblLive.ForeColor = $gray
+            $lblPending.Text = 'Session controls need the server running.'; $lblPending.ForeColor = $gray
+        } else {
+            $lblLive.Text = "LIVE: $($script:sessOptions[$live].Label)"; $lblLive.ForeColor = $green
+            if ($script:switching) {
+                $lblPending.Text = "Switching to $($script:sessOptions[$script:switching.Key].Label)... (a few seconds)"
+                $lblPending.ForeColor = [System.Drawing.Color]::DarkOrange
+            } elseif ($script:pendingSess) {
+                $lblPending.Text = "Selected: $($script:sessOptions[$script:pendingSess].Label)  -  press Confirm to apply"
+                $lblPending.ForeColor = [System.Drawing.Color]::DarkOrange
+            } else {
+                $lblPending.Text = 'Pick a session above, then Confirm.'; $lblPending.ForeColor = $gray
+            }
+        }
+
+        $armed = $ok -and $script:pendingSess -and -not $script:switching
+        $btnConfirmSess.Enabled = $armed
+        $btnCancelSess.Enabled = [bool]$script:pendingSess
+        if ($armed) {
+            $verb = if ($script:pendingSess -eq 'restart') { "Confirm: restart $($script:sessOptions[$live].Label)" } else { "Confirm: switch to $($script:sessOptions[$script:pendingSess].Label)" }
+            $btnConfirmSess.Text = $verb
+            $btnConfirmSess.BackColor = [System.Drawing.Color]::FromArgb(255, 160, 60); $btnConfirmSess.ForeColor = [System.Drawing.Color]::Black
+        } else {
+            $btnConfirmSess.Text = 'Confirm'
+            $btnConfirmSess.BackColor = [System.Drawing.SystemColors]::Control; $btnConfirmSess.ForeColor = $gray
+        }
+    }
+
+    function Update-ServerTab {
+        Update-JoinAddress
+        $procs = Get-ServerProcess
+        $running = @($procs).Count -gt 0
+        $st = if ($running) { Get-PluginState } else { $null }
+        $cur = Get-Settings
+        $trackName = $cur.track; if ($script:tracksByKey.ContainsKey("$($cur.track)|$($cur.layout)")) { $trackName = $script:tracksByKey["$($cur.track)|$($cur.layout)"].Info.Name }
+        if ($running) {
+            $p = @($procs)[0]
+            $up = (Get-Date) - $p.StartTime
+            $lblBig.Text = 'RUNNING'; $lblBig.ForeColor = $green
+            $sess = if ($st) { $st.sessionName + $(if ($st.hotlap -and $st.sessionType -eq 1) { '  (hotlap mode)' }) } else { 'chat plugin not responding' }
+            $nPlayers = if ($st) { @($st.players).Count } else { '?' }
+            $lblInfo.Text = ("Track: {0}    Session: {1}`nPlayers: {2} / {3}    Up: {4:%d}d {4:hh}h {4:mm}m    Incident limit: {5}" -f $trackName, $sess, $nPlayers, $cur.maxClients, $up, $(if ($st) { if ($st.limit -gt 0) { $st.limit } else { 'off' } } else { '?' }))
+        } else {
+            $lblBig.Text = 'STOPPED'; $lblBig.ForeColor = $gray
+            $lblInfo.Text = "Track: $trackName`nPress Start to run the server."
+        }
+        $script:serverRunning = $running
+        if ($running) { $btnPower.Text = 'Stop server'; $btnPower.ForeColor = [System.Drawing.Color]::DarkRed }
+        else { $btnPower.Text = 'Start server'; $btnPower.ForeColor = $green }
+        $btnRestart.Enabled = $running
+        foreach ($b in $sessionButtons) { $b.Enabled = [bool]$st }
+        $script:lastState = $st
+        Update-SessionUI $st
+
+        # Refresh the player list, keeping the selection.
+        $selCar = if ($lvPlayers.SelectedItems.Count -gt 0) { $lvPlayers.SelectedItems[0].Tag } else { $null }
+        $lvPlayers.BeginUpdate()
+        $lvPlayers.Items.Clear()
+        if ($st) {
+            foreach ($pl in @($st.players)) {
+                if (-not $pl) { continue }
+                $carName = $pl.model; if ($script:carsById.ContainsKey($pl.model)) { $carName = $script:carsById[$pl.model].Name }
+                $inc = if ($st.limit -gt 0) { "$($pl.incidents) / $($st.limit)" } else { "$($pl.incidents)" }
+                $it = New-Object System.Windows.Forms.ListViewItem([string]$pl.name)
+                [void]$it.SubItems.Add([string]$carName); [void]$it.SubItems.Add($inc); [void]$it.SubItems.Add([string]$pl.best)
+                $it.Tag = [int]$pl.car
+                [void]$lvPlayers.Items.Add($it)
+                if ($null -ne $selCar -and $selCar -eq $it.Tag) { $it.Selected = $true }
+            }
+        }
+        $lvPlayers.EndUpdate()
+        $lblPlayersNote.Text = if (-not $running) { '' } elseif ($lvPlayers.Items.Count -eq 0) { 'Nobody connected yet. Updates every 2 seconds.' } else { 'Updates every 2 seconds.' }
+    }
+
+    function Invoke-Busy([scriptblock]$Work) {
+        $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
+        try { & $Work } catch { [void](Show-Msg "Error: $($_.Exception.Message)" 'Error') }
+        finally { $form.Cursor = [System.Windows.Forms.Cursors]::Default; Update-ServerTab }
+    }
+
+    function Start-FromPanel {
+        $cur = Get-Settings
+        [void](Invoke-ApplySettings $cur)
+        $res = Start-AcServer $cur
+        if (-not $res.Ok) { [void](Show-Msg $res.Message 'Error') }
+    }
+
+    function Send-Panel([string]$Text) {
+        try { Send-PluginCommand (Get-Settings) $Text } catch { [void](Show-Msg "Could not reach the chat plugin: $($_.Exception.Message)" 'Error') }
+    }
+
+    $btnPower.add_Click({
+        if (-not $script:serverRunning) { Invoke-Busy { Start-FromPanel }; return }
+        if ($lvPlayers.Items.Count -gt 0) {
+            if ((Show-Msg "$($lvPlayers.Items.Count) player(s) are connected. Stop the server anyway?" 'Question' 'YesNo') -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+        }
+        Invoke-Busy { [void](Stop-AcServer) }
+    })
+    $btnRestart.add_Click({
+        if ($lvPlayers.Items.Count -gt 0) {
+            if ((Show-Msg "$($lvPlayers.Items.Count) player(s) are connected and will be dropped. Restart anyway?" 'Question' 'YesNo') -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+        }
+        Invoke-Busy { [void](Stop-AcServer); Start-FromPanel }
+    })
+    $btnCopyAddr.add_Click({ Update-JoinAddress -Force; Copy-Text $script:joinAddr $btnCopyAddr })
+    $btnCopyInvite.add_Click({ Copy-Text (Get-InviteText (Get-Settings)) $btnCopyInvite })
+    $btnGuide.add_Click({ $tabs.SelectedTab = $pgStart })
+    foreach ($rb in $script:sessRadios.Values) {
+        $rb.add_CheckedChanged({
+            param($sender, $e)
+            if ($script:suppressSess -or -not $sender.Checked) { return }
+            $script:pendingSess = [string]$sender.Tag
+            Update-SessionUI $script:lastState
+        })
+    }
+    $btnCancelSess.add_Click({ Clear-SessionPick; Update-SessionUI $script:lastState })
+    $btnConfirmSess.add_Click({
+        $k = $script:pendingSess
+        if (-not $k) { return }
+        $st = $script:lastState
+        $live = $script:sessOptions[(Get-LiveSessionKey $st)].Label
+        $n = @($st.players | Where-Object { $_ }).Count
+        $what = if ($k -eq 'restart') { "Restart the current session ($live) from the beginning?" } else { "Switch the server from $live to $($script:sessOptions[$k].Label) now?" }
+        $who = if ($n -gt 0) { "`n`n$n player(s) connected. They stay connected and are moved over; the current session ends for everyone." } else { "`n`nNobody is connected right now." }
+        if ((Show-Msg "$what$who" 'Question' 'YesNo') -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+        Send-Panel $script:sessOptions[$k].Cmd
+        $wait = if ($k -eq 'restart') { 4 } else { 25 }
+        $script:switching = @{ Key = $k; Until = (Get-Date).AddSeconds($wait) }
+        Clear-SessionPick
+        Update-SessionUI $st
+    })
+    $btnSetLimit.add_Click({ Send-Panel "!limit $([int]$numLiveLimit.Value)"; $numInc.Value = $numLiveLimit.Value })
+    $sayAction = { $t = $txtSay.Text.Trim(); if ($t) { Send-Panel ($t.TrimStart('!')); $txtSay.Clear() } }
+    $btnSay.add_Click($sayAction)
+    $txtSay.add_KeyDown({ param($sender, $e) if ($e.KeyCode -eq 'Enter') { $e.SuppressKeyPress = $true; & $sayAction } })
+    $btnKick.add_Click({
+        if ($lvPlayers.SelectedItems.Count -eq 0) { [void](Show-Msg 'Select a player in the list first.' 'Warning'); return }
+        $it = $lvPlayers.SelectedItems[0]
+        if ((Show-Msg "Kick $($it.Text)?" 'Question' 'YesNo') -eq [System.Windows.Forms.DialogResult]::Yes) { Send-Panel "!kick #$($it.Tag)" }
+    })
+
+    # =================================================================== GETTING STARTED TAB
+    $script:parent = $pgStart
+    $okColor = $green
+    $badColor = [System.Drawing.Color]::DarkRed
+    $small = New-Object System.Drawing.Font('Segoe UI', 9)
+
+    $h = Add-Ctl Label 12 10 360 22 '1. Set up this PC  (one time)'; $h.Font = $bold
+    $btnRecheck = Add-Ctl Button 386 6 96 28 'Re-check'
+
+    function Add-Step([int]$Y, [string]$Title, [string]$Body, [switch]$WithStatus) {
+        $t = Add-Ctl Label 12 $Y 470 22 $Title; $t.Font = $bold
+        $st = $null
+        $by = $Y + 22
+        if ($WithStatus) { $st = Add-Ctl Label 12 $by 470 22 ''; $by += 22 }
+        $b = Add-Ctl Label 12 $by 470 40 $Body; $b.ForeColor = $gray
+        return @{ Status = $st; Body = $b; Next = $by + 42 }
+    }
+
+    $s1 = Add-Step 40 'Step 1  -  Tailscale on this PC' 'Install Tailscale and sign in. Your PC gets a 100.x address that friends connect to.' -WithStatus
+    $stTs = $s1.Status
+    $btnGetTs = Add-Ctl Button 12 $s1.Next 170 28 'Download Tailscale'
+
+    $s2 = Add-Step 162 'Step 2  -  Windows Firewall' 'Lets friends in on the server ports, only from Tailscale (100.x) addresses. Windows asks for admin once.' -WithStatus
+    $stFw = $s2.Status
+    $btnFw = Add-Ctl Button 12 $s2.Next 170 28 'Run firewall setup'
+
+    $s3 = Add-Step 284 'Step 3  -  Share this PC with each friend' ''
+    $stShare = $s3.Body
+    $btnShare = Add-Ctl Button 12 $s3.Next 230 28 'Open Tailscale machines page'
+
+    $s4 = Add-Step 384 'Step 4  -  Limit friends to the AC ports (recommended)' 'Access controls: friends (autogroup:shared) only get ports 9600 + 8081 on this PC. Copy the rules and paste them in.'
+    $btnCopyRules = Add-Ctl Button 12 $s4.Next 170 28 'Copy access rules'
+    $btnOpenAcl = Add-Ctl Button 188 $s4.Next 200 28 'Open access controls page'
+
+    $s5 = Add-Step 484 'Step 5  -  Start the server and send the invite' 'Start it on the Server tab, then send the invite on the right, plus the share link from step 3.'
+    $btnGoServer = Add-Ctl Button 12 $s5.Next 170 28 'Go to Server tab'
+    $h = Add-Ctl Label 500 10 486 22 '2. Invite friends'; $h.Font = $bold
+    $lblInvNote = Add-Ctl Label 500 34 486 40 'Copy this and send it to anyone new. It updates automatically with your current address, track and cars.'
+    $lblInvNote.ForeColor = $gray
+    $txtInvite = Add-Ctl TextBox 500 76 486 434
+    $txtInvite.Multiline = $true; $txtInvite.ReadOnly = $true; $txtInvite.ScrollBars = 'Vertical'; $txtInvite.WordWrap = $true
+    $txtInvite.Font = New-Object System.Drawing.Font('Consolas', 9.5)
+    $txtInvite.BackColor = [System.Drawing.Color]::White
+    $btnStartCopyInvite = Add-Ctl Button 500 518 190 34 'Copy invite message'
+    $btnStartCopyInvite.Font = $bold
+    $btnStartCopyAddr = Add-Ctl Button 696 518 140 34 'Copy address only'
+    $btnOpenFriends = Add-Ctl Button 842 518 144 34 'Open friends file'
+    $lblInvFoot = Add-Ctl Label 500 560 486 40 'New friends also need your Tailscale share invite from step 3, or the address won''t work for them. Send both.'
+    $lblInvFoot.ForeColor = [System.Drawing.Color]::DarkOrange
+
+    function Get-AccessRulesText {
+        $cur = Get-Settings
+        $a = Get-TailscaleIp
+        if (-not $a) { $a = '<this PC''s 100.x address>' }
+        $tcp = (@([string]$cur.tcpPort, [string]$cur.httpPort) | Select-Object -Unique | ForEach-Object { "`"tcp:$_`"" }) -join ', '
+@"
+"grants": [
+  // Me and my own devices: full access
+  { "src": ["autogroup:member"], "dst": ["*"], "ip": ["*"] },
+
+  // Friends I shared this PC with: only the Assetto Corsa server ports
+  { "src": ["autogroup:shared"], "dst": ["$a"], "ip": [$tcp, "udp:$($cur.udpPort)"] }
+],
+"@
+    }
+
+    function Update-StartTab {
+        $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
+        try {
+            $cur = Get-Settings
+            $chk = Get-HostChecks $cur
+            $script:hostChecks = $chk
+            if ($chk.TailscaleIp) {
+                $stTs.Text = "[OK]  Connected  -  this PC is $($chk.TailscaleIp)  ($($chk.HostName))"; $stTs.ForeColor = $okColor
+            } elseif ($chk.TailscaleInstalled) {
+                $stTs.Text = '[!]  Installed but not connected - open Tailscale from the tray and sign in'; $stTs.ForeColor = $badColor
+            } else {
+                $stTs.Text = '[!]  Not installed'; $stTs.ForeColor = $badColor
+            }
+            $btnGetTs.Visible = -not $chk.TailscaleIp
+            if ($chk.FirewallReady) { $stFw.Text = '[OK]  Firewall rules are in place'; $stFw.ForeColor = $okColor; $btnFw.Text = 'Run again' }
+            else { $stFw.Text = '[!]  Not set up yet - friends will be blocked'; $stFw.ForeColor = $badColor; $btnFw.Text = 'Run firewall setup' }
+            $stShare.Text = "Machines > '...' next to $($chk.HostName) > Share... > send the link. They accept with their own free Tailscale account."
+            $txtInvite.Text = (Get-InviteText $cur) -replace "`r?`n", "`r`n"
+            Update-JoinAddress -Force
+            $btnStartCopyAddr.Enabled = [bool]$script:joinAddr
+        } catch {
+            $txtInvite.Text = "Could not build the invite: $($_.Exception.Message)"
+        } finally { $form.Cursor = [System.Windows.Forms.Cursors]::Default }
+    }
+
+    $btnRecheck.add_Click({ Update-StartTab })
+    $btnGetTs.add_Click({ Start-Process 'https://tailscale.com/download' })
+    $btnFw.add_Click({
+        $bat = Join-Path $Root 'Setup Firewall (run once).bat'
+        if (Test-Path -LiteralPath $bat) { Start-Process -FilePath $bat; [void](Show-Msg 'Approve the Windows admin prompt, wait for "Firewall rules added", then click Re-check here.') }
+    })
+    $btnShare.add_Click({ Start-Process 'https://login.tailscale.com/admin/machines' })
+    $btnCopyRules.add_Click({ Copy-Text (Get-AccessRulesText) $btnCopyRules; $script:rulesCopied = $true })
+    $btnOpenAcl.add_Click({ Start-Process 'https://login.tailscale.com/admin/acls' })
+    $btnGoServer.add_Click({ $tabs.SelectedTab = $pgServer })
+    $btnStartCopyInvite.add_Click({ $cur = Get-Settings; $txtInvite.Text = (Get-InviteText $cur) -replace "`r?`n", "`r`n"; Copy-Text $txtInvite.Text $btnStartCopyInvite })
+    $btnStartCopyAddr.add_Click({ Update-JoinAddress -Force; Copy-Text $script:joinAddr $btnStartCopyAddr })
+    $btnOpenFriends.add_Click({ if (Test-Path -LiteralPath $FriendsFile) { Start-Process notepad.exe -ArgumentList "`"$FriendsFile`"" } })
+
+    # =================================================================== LOGS TAB
+    $script:parent = $pgLogs
+    [void](Add-Ctl Label 8 13 34 20 'Log:')
+    $cmbLog = Add-Ctl ComboBox 44 10 190 24; $cmbLog.DropDownStyle = 'DropDownList'
+    [void]$cmbLog.Items.AddRange(@('Server output', 'Chat plugin', 'Server errors'))
+    $cmbLog.SelectedIndex = 0
+    [void](Add-Ctl Label 248 13 40 20 'Filter:')
+    $txtFilter = Add-Ctl TextBox 290 10 160 24
+    $chkAuto = Add-Ctl CheckBox 464 11 120 24 'Auto-refresh'; $chkAuto.Checked = $true
+    $chkFollow = Add-Ctl CheckBox 590 11 140 24 'Follow newest'; $chkFollow.Checked = $true
+    $btnLogRefresh = Add-Ctl Button 746 8 76 28 'Refresh'
+    $btnLogFolder = Add-Ctl Button 830 8 156 28 'Open logs folder'
+    $txtLog = Add-Ctl TextBox 8 42 978 554
+    $txtLog.Multiline = $true; $txtLog.ReadOnly = $true; $txtLog.ScrollBars = 'Both'; $txtLog.WordWrap = $false
+    $txtLog.Font = New-Object System.Drawing.Font('Consolas', 9)
+    $txtLog.BackColor = [System.Drawing.Color]::White
+    $lblLogPath = Add-Ctl Label 8 600 978 20 ''
+    $lblLogPath.ForeColor = $gray
+    $script:logSig = ''
+
+    function Get-LogPath {
+        switch ($cmbLog.SelectedIndex) {
+            0 {
+                $cur = Join-Path $ServerDir 'logs\current.txt'
+                if (Test-Path -LiteralPath $cur) { return ([IO.File]::ReadAllText($cur)).Trim() }
+                return $null
+            }
+            1 { return (Join-Path $ServerDir 'logs\plugin.log') }
+            2 {
+                $f = Get-ChildItem -LiteralPath (Join-Path $ServerDir 'logs\error') -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                if ($f) { return $f.FullName }
+                return $null
+            }
+        }
+    }
+
+    function Update-Logs([switch]$Force) {
+        $path = Get-LogPath
+        if (-not $path -or -not (Test-Path -LiteralPath $path)) {
+            $txtLog.Text = '(no log yet - start the server first)'; $lblLogPath.Text = ''; $script:logSig = ''; return
+        }
+        $fi = Get-Item -LiteralPath $path
+        $sig = "$path|$($fi.Length)|$($fi.LastWriteTimeUtc.Ticks)|$($txtFilter.Text)"
+        if (-not $Force -and $sig -eq $script:logSig) { return }
+        $script:logSig = $sig
+        $text = Read-Tail $path
+        $lines = $text -split "\r?\n"
+        $f = $txtFilter.Text.Trim()
+        if ($f) { $lines = @($lines | Where-Object { $_.IndexOf($f, [StringComparison]::OrdinalIgnoreCase) -ge 0 }) }
+        if ($lines.Count -gt 3000) { $lines = $lines[($lines.Count - 3000)..($lines.Count - 1)] }
+        if ($lines.Count -eq 0 -or ($lines.Count -eq 1 -and -not $lines[0])) { $lines = @(if ($f) { "(no lines containing '$f')" } else { '(log is empty)' }) }
+        $txtLog.Text = $lines -join "`r`n"
+        if ($chkFollow.Checked) { $txtLog.SelectionStart = $txtLog.TextLength; $txtLog.ScrollToCaret() }
+        $lblLogPath.Text = "$path   ($([Math]::Round($fi.Length / 1KB)) KB, updated $($fi.LastWriteTime.ToString('HH:mm:ss')))"
+    }
+
+    $cmbLog.add_SelectedIndexChanged({ Update-Logs -Force })
+    $txtFilter.add_TextChanged({ Update-Logs -Force })
+    $btnLogRefresh.add_Click({ Update-Logs -Force })
+    $btnLogFolder.add_Click({ Start-Process explorer.exe -ArgumentList "`"$(Join-Path $ServerDir 'logs')`"" })
+
+    # =================================================================== SAVE (setup tab)
+    $btnSave.add_Click({
+        try {
+            if (-not $script:selTrackKey) { [void](Show-Msg 'Pick a track first.' 'Warning'); return }
+            if ($script:checked.Count -eq 0) { [void](Show-Msg 'Tick at least one car.' 'Warning'); return }
+
+            $cur = Get-Settings
+            $parts = $script:selTrackKey.Split('|')
+            $cur.track = $parts[0]
+            $cur.layout = $parts[1]
+            $cur.cars = @($script:checked.ToArray())
+            $name = $txtName.Text.Trim(); if (-not $name) { $name = 'GridKeeper Server' }
+            $cur.serverName = $name
+            $cur.password = $txtPw.Text.Trim()
+            $cur.maxClients = [int]$numMax.Value
+            $cur.mode = [string]$cmbMode.SelectedItem
+            $cur.raceLaps = [int]$numLaps.Value
+            $cur.timeOfDay = [string]$cmbTime.SelectedItem
+            $cur.weather = [string]$cmbWeather.SelectedItem
+            $cur.damage = [int]$numDmg.Value
+            $cur.raceIncidentLimit = [int]$numInc.Value
+
+            $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
+            $r = Invoke-ApplySettings $cur
+            Save-Settings $cur
+            $form.Cursor = [System.Windows.Forms.Cursors]::Default
+            $numLiveLimit.Value = [Math]::Min(99, [int]$cur.raceIncidentLimit)
+
+            $msg = "Saved.`n`nTrack: $($r.Track.Name)`nCars: $(($r.Cars | ForEach-Object { $_.Name }) -join ', ')`nPlayer slots: $($r.Slots)"
+            if ($r.Capped) { $msg += "  (this track only has $($r.Track.Pitboxes) pit boxes)" }
+            if ($r.Dropped.Count -gt 0) { $msg += "`n`nNot enough slots for: $(($r.Dropped | ForEach-Object { $_.Name }) -join ', ')" }
+
+            $running = @(Get-ServerProcess).Count -gt 0
+            if ($running) {
+                $ans = Show-Msg "$msg`n`nThe server is running. Restart it now to switch?`n(Anyone connected will be dropped and can rejoin.)" 'Question' 'YesNo'
+            } else {
+                $ans = Show-Msg "$msg`n`nStart the server now?" 'Question' 'YesNo'
+            }
+            if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) {
+                Invoke-Busy { if ($running) { [void](Stop-AcServer) }; Start-FromPanel }
+                $tabs.SelectedTab = $pgServer
+            }
+        } catch {
+            $form.Cursor = [System.Windows.Forms.Cursors]::Default
+            [void](Show-Msg "Could not save: $($_.Exception.Message)" 'Error')
+        }
+    })
+
+    # =================================================================== timer + start
+    $timer = New-Object System.Windows.Forms.Timer
+    $timer.Interval = 2000
+    $timer.add_Tick({
+        try {
+            if ($tabs.SelectedTab -eq $pgServer) { Update-ServerTab }
+            elseif ($tabs.SelectedTab -eq $pgLogs -and $chkAuto.Checked) { Update-Logs }
+            elseif ($tabs.SelectedTab -eq $pgStart) { Update-JoinAddress }
+        } catch { }
+    })
+    $tabs.add_SelectedIndexChanged({
+        if ($tabs.SelectedTab -eq $pgServer) { Update-ServerTab }
+        elseif ($tabs.SelectedTab -eq $pgLogs) { Update-Logs -Force }
+        elseif ($tabs.SelectedTab -eq $pgStart) { Update-StartTab }
+    })
+
+    Update-TrackList
+    Update-CarList
+    Update-TrackLabel
+    Update-ServerTab
+    $form.Add_Shown({
+        # Launched from a hidden PowerShell, Windows may not give us focus: pop to the front once.
+        $form.TopMost = $true; $form.Activate(); $form.BringToFront(); $form.TopMost = $false
+        Write-PanelLog 'window shown'
+        if ($trackList.SelectedIndex -ge 0) { $trackList.TopIndex = [Math]::Max(0, $trackList.SelectedIndex - 5) }
+        # First run / something missing: open on the setup guide instead of the Server tab.
+        $fwOk = (Get-HostChecks (Get-Settings)).FirewallReady
+        if (-not $script:joinAddr -or -not $fwOk) { $tabs.SelectedTab = $pgStart }
+        $timer.Start()
+    })
+    $form.Add_FormClosed({ $timer.Stop() })
+    [void]$form.ShowDialog()
+} catch {
+    Write-PanelLog "ERROR: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"
+    [void](Show-Msg "Something went wrong:`n`n$($_.Exception.Message)" 'Error')
+}

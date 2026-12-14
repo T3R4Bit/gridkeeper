@@ -1,0 +1,9 @@
+# never commit a live install's data
+settings.json
+server/
+logs/
+*.log
+*.tar.gz
+SEND THIS TO FRIENDS.txt
+__pycache__/
+*.pyc

@@ -306,6 +306,96 @@ function Complete-Race {
     Write-Log "result saved: $file"
 }
 
+# ---------------------------------------------------------------- all-time records
+# Fastest clean lap per track + layout + car, from any session. Kept in server\records.json, so it survives restarts.
+$RecordsPath = Join-Path $ServerDir 'records.json'
+$script:records = @{}       # "track|layout|car" -> one entry of records.json
+$script:carNames = @{}
+
+function Get-RecordKey([string]$Track, [string]$Layout, [string]$Car) { return "$Track|$Layout|$Car".ToLower() }
+
+function Get-CarTitle([string]$Model) {
+    if (-not $script:carNames.ContainsKey($Model)) {
+        $i = $null
+        try { $i = Get-CarInfo $s.acPath $Model } catch { }
+        $script:carNames[$Model] = $(if ($i) { $i.Name } else { $Model })
+    }
+    return $script:carNames[$Model]
+}
+
+function Set-Record([string]$Track, [string]$Layout, [string]$Car, [long]$Ms, [string]$Driver, [string]$Date) {
+    # Returns $true when this lap beats the stored one.
+    if ($Ms -lt 10000 -or $Ms -gt 3600000 -or -not $Car) { return $false }
+    $k = Get-RecordKey $Track $Layout $Car
+    if ($script:records[$k] -and $script:records[$k].ms -le $Ms) { return $false }
+    $script:records[$k] = [pscustomobject][ordered]@{ track = $Track; layout = $Layout; car = $Car; ms = $Ms; time = (Format-Lap $Ms); driver = $Driver; date = $Date }
+    return $true
+}
+
+function Save-Records {
+    $list = @($script:records.Values | Sort-Object track, layout, car)
+    $tmp = "$RecordsPath.tmp"
+    [IO.File]::WriteAllText($tmp, (ConvertTo-Json -InputObject $list -Depth 3), $Utf8NoBom)
+    Move-Item -LiteralPath $tmp -Destination $RecordsPath -Force
+}
+
+function Initialize-Records {
+    if (Test-Path -LiteralPath $RecordsPath) {
+        try {
+            $list = ConvertFrom-Json ([IO.File]::ReadAllText($RecordsPath))
+            foreach ($r in $list) { if ($r) { [void](Set-Record $r.track $r.layout $r.car $r.ms $r.driver $r.date) } }
+            Write-Log "records: $($script:records.Count) loaded"
+            return
+        } catch {
+            Write-Log "records.json could not be read, kept as records.bad.json: $($_.Exception.Message)"
+            Move-Item -LiteralPath $RecordsPath -Destination (Join-Path $ServerDir 'records.bad.json') -Force
+            $script:records = @{}
+        }
+    }
+    # First run: take the fastest clean laps from the server's saved session results.
+    foreach ($f in @(Get-ChildItem -Path (Join-Path $ServerDir 'results\*.json') -ErrorAction SilentlyContinue)) {
+        try {
+            $j = ConvertFrom-Json ([IO.File]::ReadAllText($f.FullName))
+            foreach ($l in $j.Laps) { if ($l -and $l.Cuts -eq 0) { [void](Set-Record $j.TrackName $j.TrackConfig $l.CarModel $l.LapTime $l.DriverName $f.LastWriteTime.ToString('yyyy-MM-dd')) } }
+        } catch { Write-Log "records: skipped $($f.Name): $($_.Exception.Message)" }
+    }
+    Save-Records
+    Write-Log "records: $($script:records.Count) found in past results"
+}
+
+function Get-CarRecord([int]$CarId) {
+    $c = $script:cars[$CarId]
+    if (-not $c) { return $null }
+    return $script:records[(Get-RecordKey $s.track $s.layout $c.Model)]
+}
+
+function Send-Record([int]$CarId) {
+    # For the leaderboard app: ~GK1|L|milliseconds (0 = none yet)|driver|car
+    $c = $script:cars[$CarId]
+    if (-not $c -or -not $script:boardSubs.ContainsKey($CarId)) { return }
+    $r = Get-CarRecord $CarId
+    $clean = { param($t) $t = ([string]$t -replace '[|~\x00-\x1f]', ' ').Trim(); if ($t.Length -gt 40) { $t.Substring(0, 40) } else { $t } }
+    Send-Chat $CarId "~GK1|L|$(if ($r) { $r.ms } else { 0 })|$(if ($r) { & $clean $r.driver })|$(& $clean (Get-CarTitle $c.Model))"
+}
+
+function Show-Record([int]$CarId, [switch]$Quiet) {
+    $c = $script:cars[$CarId]
+    if (-not $c) { if (-not $Quiet) { Send-Chat $CarId 'Records are per car: type !record in the game.' }; return }
+    $r = Get-CarRecord $CarId
+    if ($r) { Send-Chat $CarId "All-time record, $(Get-CarTitle $c.Model): $(Format-Lap $r.ms) by $($r.driver) ($($r.date))" }
+    elseif (-not $Quiet) { Send-Chat $CarId "No clean lap yet in the $(Get-CarTitle $c.Model) on this track." }
+}
+
+function Update-Record([int]$CarId, [long]$Ms) {
+    $c = $script:cars[$CarId]
+    if (-not $c) { return }
+    $old = Get-CarRecord $CarId
+    if (-not (Set-Record $s.track $s.layout $c.Model $Ms $c.Name (Get-Date).ToString('yyyy-MM-dd'))) { return }
+    Save-Records
+    Send-All "ALL-TIME RECORD, $(Get-CarTitle $c.Model): $(Format-Lap $Ms) by $($c.Name)$(if ($old) { " (was $(Format-Lap $old.ms) by $($old.driver))" })"
+    foreach ($id in @($script:cars.Keys)) { if ($script:cars[$id].Model -eq $c.Model) { Send-Record $id } }
+}
+
 # ---------------------------------------------------------------- session switching
 function Switch-To([int]$Type, [int]$ByCar) {
     $target = $script:typeToIndex[$Type]
@@ -356,10 +446,10 @@ function Invoke-ChatCommand([int]$CarId, [string]$Text) {
         Send-Chat $CarId 'That command is for server admins only.'; return
     }
     Write-Log "cmd from $(Get-CarName $CarId): $Text"
-    if ($cmd -eq '!board') { if ($CarId -ge 0) { $script:boardSubs[$CarId] = $true; Send-Board -Only $CarId }; return }
+    if ($cmd -eq '!board') { if ($CarId -ge 0) { $script:boardSubs[$CarId] = $true; Send-Record $CarId; Send-Board -Only $CarId }; return }
     switch ($cmd) {
         '!help' {
-            Send-Chat $CarId 'Commands: !incidents  !top  !standings  !break  !help'
+            Send-Chat $CarId 'Commands: !incidents  !top  !record  !standings  !break  !help'
             if (Test-Admin $CarId) {
                 Send-Chat $CarId 'Admin: !practice  !hotlap  !qual  !race  !restart  !next'
                 Send-Chat $CarId "Admin: !limit <n>  (race incident limit, 0 = off; now $($script:limit))"
@@ -373,6 +463,7 @@ function Invoke-ChatCommand([int]$CarId, [string]$Text) {
             else { Send-Chat $CarId 'The race incident limit is off.' }
         }
         '!top' { Show-Top $CarId }
+        '!record' { Show-Record $CarId }
         { $_ -in '!standings', '!laps' } { Show-Standings $CarId }
         '!break' { Start-Break $CarId }
         '!penalty' {
@@ -490,6 +581,7 @@ function Handle-Packet([byte[]]$Data) {
                 return
             }
             Send-Chat $id 'Welcome to GridKeeper! Type !help for server commands.'
+            Show-Record $id -Quiet
             if ($script:curType -eq 1 -and $script:hotlap) { Send-Chat $id 'HOTLAP mode: clean laps only. Type !top for the leaderboard.' }
             if ($script:raceAt) { Send-Chat $id "Warm-up: the race starts in about $([int][Math]::Max(0, ($script:raceAt - (Get-Date)).TotalSeconds)) seconds." }
             if ($script:curType -eq 3 -and $script:limit -gt 0) { Send-Chat $id "Race incident limit: $($script:limit)." }
@@ -502,6 +594,7 @@ function Handle-Packet([byte[]]$Data) {
         }
         $LAP_COMPLETED {
             $id = [int]$br.ReadByte(); $ms2 = [long]$br.ReadUInt32(); $cuts = [int]$br.ReadByte()
+            if ($cuts -eq 0) { try { Update-Record $id $ms2 } catch { Write-Log "record error: $($_.Exception.Message)" } }
             if ($script:curType -eq 3 -and -not $script:raceDone) {
                 $e = Get-RaceEntry $id
                 if ($e) { $e.Laps++; $e.LastAt = Get-Date; if ($e.BreakStart) { Stop-Break $e 'finished a lap during the break' } }
@@ -564,6 +657,7 @@ function Handle-Packet([byte[]]$Data) {
 
 # ---------------------------------------------------------------- main loop
 Write-Log "plugin started (listen $($s.pluginPort), server $($s.pluginServerPort), limit $($script:limit), admins $($script:admins.Count), mode $($script:mode))"
+try { Initialize-Records } catch { Write-Log "records error: $($_.Exception.Message)" }
 Request-SessionInfo -1
 for ($i = 0; $i -lt 3; $i++) { Request-SessionInfo $i }
 for ($i = 0; $i -lt [int]$s.maxClients; $i++) { Request-CarInfo $i }

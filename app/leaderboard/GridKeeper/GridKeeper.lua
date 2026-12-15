@@ -10,6 +10,8 @@ local boardAt = 0
 local incoming = nil         -- update being received
 local penalties = {}         -- name -> last known penalty laps
 local flash = {}             -- name -> time until which the penalty is highlighted
+local record = nil           -- all-time best lap in your car on this track: { ms, name, car }
+local recordFlash = 0
 local asksLeft, nextAsk = 0, 0
 
 -- The server only sends data to cars that ask for it.
@@ -42,6 +44,13 @@ end
 
 local function onData(message)
   asksLeft = 0
+  local ms, driver, car = string.match(message, '^~GK1|L|(%d+)|(.*)|(.*)$')
+  if ms then
+    ms = tonumber(ms)
+    if record and record.car == car and ms ~= record.ms and ms > 0 then recordFlash = now + 10 end
+    record = { ms = ms, name = driver, car = car }
+    return
+  end
   local seq, phase, count, breaks = string.match(message, '^~GK1|H|(%d+)|(%a)|(%d+)|(%d)')
   if seq then
     incoming = { seq = seq, phase = phase, count = tonumber(count), breaks = breaks == '1', rows = {} }
@@ -91,6 +100,7 @@ local cGone = rgbm(0.45, 0.49, 0.56, 1)
 local cRed = rgbm(0.937, 0.267, 0.267, 1)
 local cPen = rgbm(1, 0.48, 0.48, 1)
 local cFlash = rgbm(0.937, 0.267, 0.267, 0.32)
+local cRecord = rgbm(0.29, 0.87, 0.5, 0.22)
 local cGreen = rgbm(0.29, 0.87, 0.5, 1)
 local cAmber = rgbm(0.98, 0.75, 0.14, 1)
 
@@ -112,6 +122,10 @@ local function clock(sec)
   return string.format('%d:%02d', m, s)
 end
 
+local function lapTime(ms)
+  return string.format('%d:%02d.%03d', math.floor(ms / 60000), math.floor(ms / 1000) % 60, math.floor(ms % 1000))
+end
+
 local function breakLabel(r)
   if r.brk == 'b' then
     local left = r.brkLeft - (now - boardAt)
@@ -123,7 +137,7 @@ local function breakLabel(r)
   return '-', cDim
 end
 
-local HEADER, COLUMNS, ROW = 38, 22, 30
+local HEADER, COLUMNS, ROW, FOOTER = 38, 22, 30, 44
 local L, C, R = ui.Alignment.Start, ui.Alignment.Center, ui.Alignment.End
 
 local function drawHeader(w, title, right)
@@ -139,6 +153,23 @@ local function drawNote(w, h, line1, line2)
   ui.pushDWriteFont(REGULAR)
   text(line1, 14, 14, w - 14, HEADER + 12, HEADER + 36, L, cText)
   text(line2, 12, 14, w - 14, HEADER + 34, HEADER + 54, L, cDim)
+  ui.popDWriteFont()
+end
+
+-- All-time record for the car you are driving; the server knows which one that is.
+local function drawRecord(w, bottom)
+  local y = bottom - FOOTER
+  rect(0, y, w, bottom, cHeader, 8)
+  rect(0, y, w, y + 1, cLine)
+  if recordFlash > now then rect(0, y, w, bottom, cRecord, 8) end
+  ui.pushDWriteFont(REGULAR)
+  text('ALL-TIME RECORD', 10, 14, 130, y + 5, y + 21, L, cDim)
+  text(record.car, 12, 14, w - 130, y + 20, y + 39, L, cText)
+  if record.ms > 0 then text(record.name, 11, w - 180, w - 14, y + 25, y + 41, R, cDim) end
+  ui.popDWriteFont()
+  ui.pushDWriteFont(BOLD)
+  if record.ms > 0 then text(lapTime(record.ms), 16, w - 130, w - 14, y + 4, y + 25, R, cAmber)
+  else text('no lap yet', 12, w - 130, w - 14, y + 4, y + 25, R, cDim) end
   ui.popDWriteFont()
 end
 
@@ -216,15 +247,20 @@ function windowMain(dt)
 
   -- The panel is only as tall as it needs to be.
   local rows = board and board.phase ~= 'W' and #board.rows or 0
+  local foot = record and FOOTER or 0
   if rows > 0 then
-    local need = HEADER + COLUMNS + rows * ROW + (board.phase == 'F' and 34 or 0) + 6
-    rect(0, 0, w, math.min(h, need), cPanel, 8)
+    local need = HEADER + COLUMNS + rows * ROW + (board.phase == 'F' and 34 or 0) + 6 + foot
+    local bottom = math.min(h, need)
+    rect(0, 0, w, bottom, cPanel, 8)
     local me = ac.getCar(0)
-    drawBoard(w, math.min(h, need) - 4, me and me.sessionID or -1)
+    drawBoard(w, bottom - foot - 4, me and me.sessionID or -1)
+    if record then drawRecord(w, bottom) end
     return
   end
 
-  rect(0, 0, w, math.min(h, 138), cPanel, 8)
+  local bottom = math.min(h, record and 104 + foot or 138)
+  rect(0, 0, w, bottom, cPanel, 8)
+  if record then drawRecord(w, bottom) end
   drawHeader(w, 'GRIDKEEPER', '')
   if board then
     drawNote(w, h, 'Connected', 'The score appears when the race starts.')

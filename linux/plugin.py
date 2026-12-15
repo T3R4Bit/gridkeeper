@@ -5,6 +5,7 @@ Linux port of app/scripts/plugin.ps1 - same commands, same behaviour, same state
 Started by `gridkeeper start` / `gridkeeper run`; exits when the server process exits.
 """
 import argparse
+import glob
 import json
 import math
 import os
@@ -20,6 +21,7 @@ SERVER_DIR = os.path.join(ROOT, "server")
 SETTINGS = os.path.join(ROOT, "settings.json")
 LOG = os.path.join(SERVER_DIR, "logs", "plugin.log")
 STATE = os.path.join(SERVER_DIR, "logs", "plugin_state.json")
+RECORDS = os.path.join(SERVER_DIR, "records.json")
 
 # protocol ids
 NEW_SESSION, NEW_CONNECTION, CONNECTION_CLOSED, CAR_INFO = 50, 51, 52, 54
@@ -121,6 +123,8 @@ class Plugin:
         self.speeds = {}         # car id -> km/h
         # In-game leaderboard app: it types !board once, then gets short data messages that it hides from chat.
         self.board_subs, self.board_seq, self.board_sig, self.board_at = set(), 0, "", 0
+        self.records = {}        # (track, layout, car) -> one entry of records.json
+        self.car_names = {}
         self.admins = {str(g) for g in self.s.get("adminGuids", []) if g}
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", int(self.s.get("pluginPort", 11000))))
@@ -354,6 +358,88 @@ class Plugin:
             f.write("GridKeeper official result (laps driven - penalty laps)\n\n" + "\n".join(rows) + "\n")
         log(f"result saved: {path}")
 
+    # ---- all-time records: fastest clean lap per track + layout + car, from any session.
+    # Kept in server/records.json, so it survives restarts.
+    def car_title(self, model): return self.car_names.get(model, model)
+
+    def set_record(self, track, layout, car, ms, driver, date):
+        """Returns True when this lap beats the stored one."""
+        if not car or not 10000 <= ms <= 3600000:
+            return False
+        k = (track.lower(), (layout or "").lower(), car.lower())
+        if k in self.records and self.records[k]["ms"] <= ms:
+            return False
+        self.records[k] = {"track": track, "layout": layout or "", "car": car, "ms": ms, "time": fmt_lap(ms), "driver": driver, "date": date}
+        return True
+
+    def save_records(self):
+        with open(RECORDS + ".tmp", "w", encoding="utf-8") as f:
+            json.dump([self.records[k] for k in sorted(self.records)], f, indent=2, ensure_ascii=False)
+        os.replace(RECORDS + ".tmp", RECORDS)
+
+    def init_records(self):
+        try:
+            with open(os.path.join(ROOT, "pack", "index.json"), encoding="utf-8-sig") as f:
+                self.car_names = {c["id"]: c["name"] for c in json.load(f)["cars"]}
+        except (OSError, ValueError, KeyError):
+            pass
+        if os.path.exists(RECORDS):
+            try:
+                with open(RECORDS, encoding="utf-8-sig") as f:
+                    for r in json.load(f):
+                        self.set_record(r["track"], r["layout"], r["car"], r["ms"], r["driver"], r["date"])
+                log(f"records: {len(self.records)} loaded"); return
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                log(f"records.json could not be read, kept as records.bad.json: {e}")
+                os.replace(RECORDS, os.path.join(SERVER_DIR, "records.bad.json")); self.records = {}
+        # First run: take the fastest clean laps from the server's saved session results.
+        for p in glob.glob(os.path.join(SERVER_DIR, "results", "*.json")):
+            try:
+                day = datetime.fromtimestamp(os.path.getmtime(p)).strftime("%Y-%m-%d")
+                with open(p, encoding="utf-8-sig") as f:
+                    j = json.load(f)
+                for l in j.get("Laps") or []:
+                    if l["Cuts"] == 0:
+                        self.set_record(j["TrackName"], j.get("TrackConfig"), l["CarModel"], l["LapTime"], l["DriverName"], day)
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                log(f"records: skipped {os.path.basename(p)}: {e}")
+        self.save_records()
+        log(f"records: {len(self.records)} found in past results")
+
+    def car_record(self, car):
+        c = self.cars.get(car)
+        return self.records.get((self.s["track"].lower(), (self.s.get("layout") or "").lower(), c["model"].lower())) if c else None
+
+    def send_record(self, car):
+        """For the leaderboard app: ~GK1|L|milliseconds (0 = none yet)|driver|car"""
+        c = self.cars.get(car)
+        if not c or car not in self.board_subs:
+            return
+        clean = lambda t: re.sub(r"[|~\x00-\x1f]", " ", t).strip()[:40]
+        r = self.car_record(car) or {"ms": 0, "driver": ""}
+        self.chat(car, f"~GK1|L|{r['ms']}|{clean(r['driver'])}|{clean(self.car_title(c['model']))}")
+
+    def show_record(self, car, quiet=False):
+        c, r = self.cars.get(car), self.car_record(car)
+        if r:
+            self.chat(car, f"All-time record, {self.car_title(c['model'])}: {fmt_lap(r['ms'])} by {r['driver']} ({r['date']})")
+        elif not quiet:
+            self.chat(car, f"No clean lap yet in the {self.car_title(c['model'])} on this track." if c else "Records are per car: type !record in the game.")
+
+    def update_record(self, car, ms):
+        c = self.cars.get(car)
+        if not c:
+            return
+        old = self.car_record(car)
+        if not self.set_record(self.s["track"], self.s.get("layout"), c["model"], ms, c["name"], f"{datetime.now():%Y-%m-%d}"):
+            return
+        self.save_records()
+        was = f" (was {fmt_lap(old['ms'])} by {old['driver']})" if old else ""
+        self.say(f"ALL-TIME RECORD, {self.car_title(c['model'])}: {fmt_lap(ms)} by {c['name']}{was}")
+        for cid, o in list(self.cars.items()):
+            if o["model"] == c["model"]:
+                self.send_record(cid)
+
     # ---- session switching
     def switch_to(self, stype, by):
         target = self.type_to_index.get(stype)
@@ -412,9 +498,9 @@ class Plugin:
         log(f"cmd from {self.name(car)}: {text}")
         if cmd == "!board":
             if car >= 0:
-                self.board_subs.add(car); self.send_board(only=car)
+                self.board_subs.add(car); self.send_record(car); self.send_board(only=car)
         elif cmd == "!help":
-            self.chat(car, "Commands: !incidents  !top  !standings  !break  !help")
+            self.chat(car, "Commands: !incidents  !top  !record  !standings  !break  !help")
             if self.is_admin(car):
                 self.chat(car, "Admin: !practice  !hotlap  !qual  !race  !restart  !next")
                 self.chat(car, f"Admin: !limit <n>  (race incident limit, 0 = off; now {self.limit})")
@@ -425,6 +511,8 @@ class Plugin:
             self.chat(car, f"Your race incidents: {n}/{self.limit}" if self.limit > 0 else "The race incident limit is off.")
         elif cmd == "!top":
             self.show_top(car)
+        elif cmd == "!record":
+            self.show_record(car)
         elif cmd in ("!standings", "!laps"):
             for r in self.standings()[:10] or ["No race laps yet."]:
                 self.chat(car, r)
@@ -549,6 +637,7 @@ class Plugin:
                 self.chat(cid, "You already hit the incident limit this race. Wait for the next session.")
                 self.later(3, "kick", cid); return
             self.chat(cid, "Welcome to GridKeeper! Type !help for server commands.")
+            self.show_record(cid, quiet=True)
             if self.cur_type == 1 and self.hotlap:
                 self.chat(cid, "HOTLAP mode: clean laps only. Type !top for the leaderboard.")
             if self.race_at:
@@ -564,6 +653,11 @@ class Plugin:
             self.command(cid, msg)
         elif t == LAP_COMPLETED:
             cid, ms, cuts = r.u8(), r.u32(), r.u8()
+            if cuts == 0:
+                try:
+                    self.update_record(cid, ms)
+                except OSError as e:
+                    log(f"record error: {e}")
             if self.cur_type == 3 and not self.race_done:
                 e = self.entry(cid)
                 if e:
@@ -640,6 +734,10 @@ class Plugin:
 
     def run(self):
         log(f"plugin started (listen {self.sock.getsockname()[1]}, server {self.server[1]}, limit {self.limit}, admins {len(self.admins)}, mode {self.mode})")
+        try:
+            self.init_records()
+        except OSError as e:
+            log(f"records error: {e}")
         self.req_session(-1)
         for i in range(3):
             self.req_session(i)

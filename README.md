@@ -20,6 +20,7 @@
 - **Race incident limit:** car contact, wall hits and track cuts count. Players get warned and are removed at the limit.
 - **Start modes:** Free roam, Practice, Hotlap, Qualifying, Race (warm-up, then race) or a full Race weekend, with adjustable practice, qualifying and race length (laps or minutes).
 - **Endurance / Lemons mode:** going off track or hitting things costs penalty laps, more for harder hits. Optional forced break: each driver picks when, parks and types `!break`. Score = laps driven - penalty laps, with `!standings`, admin corrections and a saved result. Also fuel, tyre wear, finish time, late joining and an extra lap. The game's own leaderboard can't show penalties, so there is an in-game app for it (below).
+- **All-time records:** the fastest clean lap for every car on every track is saved and survives restarts. GridKeeper detects which car each player is in; `!record` shows theirs. They're stored in `server/records.json`.
 - **Hotlap mode:** clean laps only, fastest lap announced to everyone, `!top` leaderboard.
 - **Invite friends in one click:** a ready-to-send message with your address, track, cars, setup steps and a one-click join link.
 - **Private by design:** the server only accepts Tailscale (100.x) addresses and is never listed in the public lobby.
@@ -73,7 +74,7 @@ In Tailscale's access controls, give shared users only the AC ports. The **Copy 
 
 ## In-game leaderboard
 
-A small Assetto Corsa app that shows everyone's laps driven, penalty laps, score and forced break live, and the winner at the end. It needs [Custom Shaders Patch](https://acstuff.club/patch/).
+A small Assetto Corsa app that shows everyone's laps driven, penalty laps, score and forced break live, and the winner at the end. It also shows the all-time record for the car you're in. It needs [Custom Shaders Patch](https://acstuff.club/patch/).
 
 - **Host:** installed into your game automatically. **Getting started & invite → Leaderboard app...** makes `GridKeeper Leaderboard.zip` for your friends.
 - **Friends:** drag the zip onto Content Manager and install it, or copy `app/leaderboard/GridKeeper` into `assettocorsa/apps/lua`.
@@ -85,7 +86,7 @@ It's optional: players without it still have `!standings`.
 
 | Everyone | Admins (Steam IDs in `adminGuids`; your own is added automatically) |
 |---|---|
-| `!help` `!incidents` `!top` `!standings` `!break` | `!practice` `!hotlap` `!qual` `!race` `!restart` `!next` `!limit <n>` `!kick <name>` `!penalty <name> <laps>` |
+| `!help` `!incidents` `!top` `!record` `!standings` `!break` | `!practice` `!hotlap` `!qual` `!race` `!restart` `!next` `!limit <n>` `!kick <name>` `!penalty <name> <laps>` |
 
 ## Command line (Windows)
 

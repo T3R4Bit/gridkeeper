@@ -5,5 +5,8 @@ logs/
 *.log
 *.tar.gz
 SEND THIS TO FRIENDS.txt
+GridKeeper Leaderboard.zip
 __pycache__/
 *.pyc
+# built on each PC by launcher/build.ps1
+GridKeeper.exe

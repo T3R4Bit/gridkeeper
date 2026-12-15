@@ -15,7 +15,15 @@ $TimeOfDayAngles = [ordered]@{
     'Afternoon (15:00)' = 32
     'Evening (17:30)'   = 72
 }
-$Modes = @('Free roam', 'Race weekend')
+$Modes = @('Free roam', 'Practice', 'Hotlap', 'Qualifying', 'Race', 'Race weekend')
+$ModeHelp = @{
+    'Free roam'    = 'Free roam: open driving for 10 hours, ignores the practice time.'
+    'Practice'     = 'Practice: repeats practice until an admin switches session.'
+    'Hotlap'       = 'Hotlap: clean laps only, fastest lap is announced, !top shows the leaderboard.'
+    'Qualifying'   = 'Qualifying: repeats qualifying until an admin switches session.'
+    'Race'         = 'Race: practice time is the warm-up once someone joins, then the race.'
+    'Race weekend' = 'Race weekend: practice, then qualifying, then the race, on a timer.'
+}
 
 # ---------------------------------------------------------------- settings
 
@@ -47,7 +55,25 @@ function Get-DefaultSettings {
         publicAddress = ''
         # Chat-command / incident plugin
         raceIncidentLimit = 10        # 0 = off
+        practiceMinutes   = 10        # also the warm-up length in Race mode
         qualifyMinutes    = 10
+        raceMinutes       = 0         # 0 = race by laps (raceLaps), otherwise a timed race
+        # Endurance / Lemons-style penalty laps (score = laps driven - penalty laps)
+        penaltyLaps       = $false
+        penOffTrack       = 1         # laps per track cut
+        penCarHit         = 1         # laps per car contact (both drivers)
+        penWallHit        = 1         # laps per wall/barrier hit
+        penMinSpeed       = 15        # ignore hits slower than this (km/h)
+        penBySpeed        = $true     # hits from 40 km/h cost x2, from 80 km/h x3
+        breakMinutes      = 0         # forced break length, 0 = off (needs penalty laps + a timed race)
+        breakFirst        = 30        # no break in the first N minutes
+        breakLast         = 30        # the break must be over N minutes before the end
+        breakPenalty      = 10        # penalty laps for not taking it
+        fuelRate          = 100
+        tyreWear          = 100
+        raceOverMinutes   = 3         # time to finish after the winner
+        raceOpenJoin      = $false    # allow joining while the race is running
+        raceExtraLap      = $false    # timed races: one more lap when time runs out
         adminGuids        = @()       # Steam IDs (7656...) allowed to use admin chat commands
         pluginPort        = 11000     # plugin listens here (localhost only)
         pluginServerPort  = 12000     # acServer listens for plugin commands here (localhost only)
@@ -324,14 +350,15 @@ SLEEP_TIME=1
 CLIENT_SEND_INTERVAL_HZ=18
 SEND_BUFFER_SIZE=0
 RECV_BUFFER_SIZE=0
-RACE_OVER_TIME=180
+RACE_OVER_TIME=$(60 * [Math]::Max(1, [int]$s.raceOverMinutes))
+RACE_EXTRA_LAP=$([int][bool]$s.raceExtraLap)
 KICK_QUORUM=85
 VOTING_QUORUM=80
 VOTE_DURATION=20
 BLACKLIST_MODE=1
-FUEL_RATE=100
+FUEL_RATE=$([int]$s.fuelRate)
 DAMAGE_MULTIPLIER=$([int]$s.damage)
-TYRE_WEAR_RATE=100
+TYRE_WEAR_RATE=$([int]$s.tyreWear)
 ALLOWED_TYRES_OUT=2
 ABS_ALLOWED=1
 TC_ALLOWED=1
@@ -354,10 +381,13 @@ MAX_CONTACTS_PER_KM=5
 "@
 
     # Always Practice -> Qualify -> Race (in that order; the chat plugin relies on it) so
-    # admins can switch with !practice / !hotlap / !qual / !race. "Free roam" just makes
-    # practice last 10 hours instead of 10 minutes.
-    $practiceMin = if ($s.mode -eq 'Race weekend') { 10 } else { 600 }
-    $practiceName = if ($s.mode -eq 'Race weekend') { 'Practice' } else { 'Free Roam' }
+    # admins can switch with !practice / !hotlap / !qual / !race. The plugin
+    # keeps the server in the chosen mode; in Race mode it also runs the warm-up countdown.
+    $practiceMin = if ($s.mode -in 'Free roam', 'Race') { 600 } else { [Math]::Max(1, [int]$s.practiceMinutes) }
+    $practiceName = if ($s.mode -eq 'Free roam') { 'Free Roam' } else { 'Practice' }
+    $qualifyMin = [Math]::Max(1, [int]$s.qualifyMinutes)
+    $raceMin = [Math]::Max(0, [int]$s.raceMinutes)
+    $raceLaps = if ($raceMin -gt 0) { 0 } else { [int]$s.raceLaps }
     $cfg += @"
 [PRACTICE]
 NAME=$practiceName
@@ -366,14 +396,15 @@ IS_OPEN=1
 
 [QUALIFY]
 NAME=Qualify
-TIME=$([int]$s.qualifyMinutes)
+TIME=$qualifyMin
 IS_OPEN=1
 
 [RACE]
 NAME=Race
-LAPS=$([int]$s.raceLaps)
+LAPS=$raceLaps
+TIME=$raceMin
 WAIT_TIME=60
-IS_OPEN=2
+IS_OPEN=$(if ($s.raceOpenJoin) { 1 } else { 2 })
 
 "@
 
@@ -430,6 +461,10 @@ function Invoke-ApplySettings($s) {
         $cars += $c
     }
     if ($cars.Count -eq 0) { throw 'Pick at least one car.' }
+    if ($s.penaltyLaps -and [int]$s.breakMinutes -gt 0) {
+        $need = [int]$s.breakFirst + [int]$s.breakMinutes + [int]$s.breakLast
+        if ([int]$s.raceMinutes -lt $need) { throw "The forced break needs a race set in minutes, at least $need long. Change the race length, or turn the break off in Endurance / Lemons." }
+    }
 
     $slots = [int]$s.maxClients
     $capped = $false
@@ -590,6 +625,7 @@ function Get-InviteText($s) {
     }
     $pw = if ($s.password) { $s.password } else { 'none' }
     $link = if ($ip) { "acmanager://race/online/join?ip=$ip&httpPort=$($s.httpPort)" } else { '' }
+    $board = if ($s.penaltyLaps) { "`n4. Live race score in the game: drag the `"GridKeeper Leaderboard.zip`" I send you onto Content Manager,`n   install it, then open GridKeeper Leaderboard from the app bar in the game. Needs Custom Shaders Patch." } else { '' }
 @"
 Join my Assetto Corsa server "$($s.serverName)"!
 
@@ -603,7 +639,7 @@ FIRST TIME? One-time setup (about 5 minutes):
    Sign in, then open the share-invite link I send you and accept it.
 2. Install Content Manager: https://acstuff.club/app/
    (point it at your Assetto Corsa folder when it asks)
-3. Install anything marked [mod] above.
+3. Install anything marked [mod] above.$board
 
 TO JOIN:
 - Content Manager > Drive > Online > "+" (Add server) at the bottom
@@ -611,6 +647,32 @@ TO JOIN:
 - Or one-click: paste this into your browser address bar:
   $link
 "@
+}
+
+# ---------------------------------------------------------------- in-game leaderboard app
+$LeaderboardZip = Join-Path $Root 'GridKeeper Leaderboard.zip'
+
+function Export-LeaderboardApp([string]$OutFile = $LeaderboardZip) {
+    # Zip laid out from the game folder, so Content Manager installs it when dropped on its window.
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $src = Join-Path $Root 'leaderboard\GridKeeper'
+    if (-not (Test-Path -LiteralPath $src)) { throw "The leaderboard app is missing: $src" }
+    if (Test-Path -LiteralPath $OutFile) { Remove-Item -LiteralPath $OutFile }
+    $zip = [System.IO.Compression.ZipFile]::Open($OutFile, 'Create')
+    try {
+        foreach ($f in Get-ChildItem -LiteralPath $src -File) {
+            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $f.FullName, "apps/lua/GridKeeper/$($f.Name)")
+        }
+    } finally { $zip.Dispose() }
+    return $OutFile
+}
+
+function Install-LeaderboardApp([string]$AcPath) {
+    # Puts the app in this PC's own game.
+    $dst = Join-Path $AcPath 'apps\lua\GridKeeper'
+    New-Item -ItemType Directory -Force -Path $dst | Out-Null
+    Copy-Item -Path (Join-Path $Root 'leaderboard\GridKeeper\*') -Destination $dst -Force
+    return $dst
 }
 
 function Get-HostChecks($s) {

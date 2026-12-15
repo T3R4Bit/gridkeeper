@@ -19,7 +19,7 @@ $END_SESSION = 55; $CHAT = 57; $CLIENT_LOADED = 58; $SESSION_INFO = 59; $ERROR_M
 $LAP_COMPLETED = 73; $CLIENT_EVENT = 130
 $CE_COLLISION_WITH_CAR = 10; $CE_COLLISION_WITH_ENV = 11
 $GET_CAR_INFO = 201; $SEND_CHAT = 202; $BROADCAST_CHAT = 203; $GET_SESSION_INFO = 204
-$KICK_USER = 206; $NEXT_SESSION = 207; $RESTART_SESSION = 208
+$REALTIME_POS = 200; $CAR_UPDATE = 53; $KICK_USER = 206; $NEXT_SESSION = 207; $RESTART_SESSION = 208
 $PANEL_COMMAND = 250   # not part of the AC protocol: sent by the local control panel (localhost only)
 
 $SessionTypeNames = @{ 0 = 'Booking'; 1 = 'Practice'; 2 = 'Qualify'; 3 = 'Race' }
@@ -31,13 +31,38 @@ $script:cars = @{}          # car id -> @{ Name; Guid; Model }
 $script:incidents = @{}     # guid -> count (reset every new session)
 $script:lastIncident = @{}  # guid -> time of last counted contact/wall hit
 $script:best = @{}          # guid -> @{ Name; Ms; Model }  (hotlap leaderboard)
-$script:hotlap = $false
+$script:mode = [string]$s.mode
+$script:hotlap = ($script:mode -eq 'Hotlap')
+# Session type to stay in (1 practice, 2 qualifying, 0 = follow the normal order).
+$script:homeType = switch ($script:mode) { 'Free roam' { 1 } 'Practice' { 1 } 'Hotlap' { 1 } 'Qualifying' { 2 } default { 0 } }
+$script:switchUntil = [datetime]::MinValue
+$script:autoRace = ($script:mode -eq 'Race')          # Race: warm-up countdown, then race
+$script:raceAt = $null
+$script:raceWarned = $false
+$script:raceHadCars = $false
+$RaceWarmupSeconds = 60 * [Math]::Max(1, [int]$s.practiceMinutes)
 $script:curIndex = -1
 $script:curType = -1
 $script:curName = ''
 $script:sessionCount = 3
 $script:pending = New-Object System.Collections.ArrayList
 $script:limit = [int]$s.raceIncidentLimit
+$script:penOn = [bool]$s.penaltyLaps
+$script:race = @{}          # guid -> @{ Name; Laps; Pen; LastAt }  (kept if someone reconnects)
+$script:raceDone = $false
+# Forced break: a driver parks, types !break and stays stopped for breakMinutes.
+$script:breakLen = 60 * [int]$s.breakMinutes
+$script:breakFrom = 60 * [int]$s.breakFirst                                                       # earliest start
+$script:breakTo = 60 * ([int]$s.raceMinutes - [int]$s.breakLast - [int]$s.breakMinutes)           # latest start
+$script:breakOn = $script:penOn -and $script:breakLen -gt 0 -and [int]$s.raceMinutes -gt 0 -and $script:breakTo -ge $script:breakFrom
+$script:raceStart = $null
+$script:breakStage = 0      # 0 = not open yet, 1 = open, 2 = last call sent, 3 = closed
+$script:speeds = @{}        # car id -> km/h
+# In-game leaderboard app: it types !board once, then gets short data messages that it hides from chat.
+$script:boardSubs = @{}     # car id -> $true
+$script:boardSeq = 0
+$script:boardSig = ''
+$script:boardAt = [datetime]::MinValue
 $script:admins = @($s.adminGuids | ForEach-Object { [string]$_ })
 
 # ---------------------------------------------------------------- sending
@@ -81,11 +106,11 @@ function Write-State {
     $players = @(foreach ($id in @($script:cars.Keys | Sort-Object)) {
         $c = $script:cars[$id]
         $b = $script:best[$c.Guid]
-        [ordered]@{ car = [int]$id; name = $c.Name; model = $c.Model; incidents = [int]$script:incidents[$c.Guid]; best = $(if ($b) { Format-Lap $b.Ms } else { '' }) }
+        [ordered]@{ car = [int]$id; name = $c.Name; model = $c.Model; incidents = [int]$script:incidents[$c.Guid]; laps = [int]$script:race[$c.Guid].Laps; penalty = [int]$script:race[$c.Guid].Pen; break = (Get-BreakText $script:race[$c.Guid]); best = $(if ($b) { Format-Lap $b.Ms } else { '' }) }
     })
     $st = [ordered]@{
         updated = (Get-Date).ToString('o'); sessionIndex = $script:curIndex; sessionType = $script:curType
-        sessionName = $script:curName; hotlap = $script:hotlap; limit = $script:limit; players = $players
+        sessionName = $script:curName; hotlap = $script:hotlap; limit = $script:limit; penalties = $script:penOn; players = $players
     }
     try { [IO.File]::WriteAllText($StatePath, (ConvertTo-Json $st -Depth 4), $Utf8NoBom) } catch { }
 }
@@ -108,14 +133,177 @@ function Add-Incident([int]$CarId, [string]$Why, [int]$Points = 1) {
     }
 }
 
-function Test-Debounced([int]$CarId) {
+function Test-Debounced([int]$CarId, [string]$Kind = '') {
     # One contact usually produces a burst of collision events; count it once.
     $c = $script:cars[$CarId]; if (-not $c) { return $false }
     $now = Get-Date
-    $last = $script:lastIncident[$c.Guid]
+    $key = $c.Guid + $Kind
+    $last = $script:lastIncident[$key]
     if ($last -and ($now - $last).TotalSeconds -lt 3) { return $false }
-    $script:lastIncident[$c.Guid] = $now
+    $script:lastIncident[$key] = $now
     return $true
+}
+
+# ---------------------------------------------------------------- penalty laps (race only)
+# The AC server cannot change the game's own lap count, so the official score is kept here.
+function Get-RaceEntry([int]$CarId) {
+    $c = $script:cars[$CarId]
+    if (-not $c -or -not $c.Guid) { return $null }
+    if (-not $script:race.ContainsKey($c.Guid)) {
+        $script:race[$c.Guid] = [pscustomobject]@{ Name = $c.Name; Laps = 0; Pen = 0; LastAt = [datetime]::MaxValue; BreakStart = $null; BreakDone = $false; BreakMissed = $false; MovedAt = $null }
+    }
+    return $script:race[$c.Guid]
+}
+
+function Add-Penalty([int]$CarId, [string]$Why, [int]$Laps) {
+    if (-not $script:penOn -or $script:curType -ne 3 -or $script:raceDone -or $Laps -le 0) { return }
+    $e = Get-RaceEntry $CarId
+    if (-not $e -or $e.BreakStart) { return }      # parked on a break: not their fault
+    $e.Pen += $Laps
+    Send-All "PENALTY: $($e.Name) +$Laps lap(s), $Why. Score $($e.Laps - $e.Pen) ($($e.Laps) driven - $($e.Pen) penalty)"
+}
+
+function Get-HitLaps([int]$Base, [double]$Speed) {
+    if (-not $s.penBySpeed) { return $Base }
+    if ($Speed -ge 80) { return 3 * $Base }
+    if ($Speed -ge 40) { return 2 * $Base }
+    return $Base
+}
+
+# ---------------------------------------------------------------- forced break
+function Format-Clock([double]$Sec) { $n = [int][Math]::Max(0, [Math]::Ceiling($Sec)); return ('{0}:{1:00}' -f [int][Math]::Floor($n / 60), ($n % 60)) }
+
+function Get-BreakText($e) {
+    if (-not $script:breakOn -or $script:curType -ne 3) { return '' }
+    if (-not $e) { return 'not yet' }
+    if ($e.BreakDone) { return 'done' }
+    if ($e.BreakMissed) { return 'missed' }
+    if ($e.BreakStart) { return "$(Format-Clock ($script:breakLen - ((Get-Date) - $e.BreakStart).TotalSeconds)) left" }
+    return 'not yet'
+}
+
+function Start-Break([int]$CarId) {
+    if (-not $script:breakOn) { Send-Chat $CarId 'There is no forced break on this server.'; return }
+    if ($script:curType -ne 3 -or $script:raceDone -or -not $script:raceStart) { Send-Chat $CarId 'Breaks only work during the race.'; return }
+    $e = Get-RaceEntry $CarId
+    if (-not $e) { return }
+    $el = ((Get-Date) - $script:raceStart).TotalSeconds
+    if ($e.BreakDone) { Send-Chat $CarId 'You already took your break.' }
+    elseif ($e.BreakStart) { Send-Chat $CarId "On a break: $(Get-BreakText $e). Stay stopped." }
+    elseif ($el -lt $script:breakFrom) { Send-Chat $CarId "Too early. Breaks open in $(Format-Clock ($script:breakFrom - $el))." }
+    elseif ($el -gt $script:breakTo) { Send-Chat $CarId 'Too late: the break window is closed.' }
+    elseif ([double]$script:speeds[$CarId] -gt 10) { Send-Chat $CarId 'Park in the pits first, then type !break.' }
+    else {
+        $e.BreakStart = Get-Date; $e.MovedAt = $null
+        Send-All "BREAK: $($e.Name) is on a $($script:breakLen / 60) minute break."
+        Send-Chat $CarId 'Stay stopped until I tell you to go. Driving off early cancels it.'
+    }
+}
+
+function Stop-Break($e, [string]$Why) {
+    $e.BreakStart = $null; $e.MovedAt = $null
+    Send-All "BREAK CANCELLED: $($e.Name) $Why. The full break has to be taken again."
+}
+
+function Update-Breaks([datetime]$Now) {
+    if (-not $script:breakOn -or $script:curType -ne 3 -or $script:raceDone -or -not $script:raceStart) { return }
+    foreach ($e in @($script:race.Values)) {
+        if ($e.BreakStart -and ($Now - $e.BreakStart).TotalSeconds -ge $script:breakLen) {
+            $e.BreakStart = $null; $e.BreakDone = $true
+            Send-All "BREAK DONE: $($e.Name) can go."
+        }
+    }
+    $el = ($Now - $script:raceStart).TotalSeconds
+    if ($script:breakStage -eq 0 -and $el -ge $script:breakFrom) {
+        $script:breakStage = 1
+        Send-All "BREAKS ARE OPEN: park in the pits and type !break. Start it within $(Format-Clock ($script:breakTo - $el)) or get +$($s.breakPenalty) laps."
+    }
+    if ($script:breakStage -eq 1 -and $el -ge $script:breakTo - 300) {
+        $script:breakStage = 2
+        $late = @($script:cars.Keys | ForEach-Object { Get-RaceEntry $_ } | Where-Object { $_ -and -not $_.BreakDone -and -not $_.BreakStart } | ForEach-Object { $_.Name })
+        if ($late.Count -gt 0 -and $script:breakTo -gt $el) { Send-All "LAST CALL for breaks ($(Format-Clock ($script:breakTo - $el)) left to start): $($late -join ', ')" }
+    }
+    if ($el -gt $script:breakTo) {
+        $script:breakStage = 3
+        foreach ($id in @($script:cars.Keys)) { [void](Get-RaceEntry $id) }
+        foreach ($e in @($script:race.Values)) {
+            if ($e.BreakDone -or $e.BreakStart -or $e.BreakMissed) { continue }
+            $e.BreakMissed = $true; $e.Pen += [int]$s.breakPenalty
+            Send-All "PENALTY: $($e.Name) +$($s.breakPenalty) lap(s), missed the forced break. Score $($e.Laps - $e.Pen)"
+        }
+    }
+}
+
+function Get-Standings {
+    @($script:race.Values | Sort-Object @{ Expression = { $_.Laps - $_.Pen }; Descending = $true }, @{ Expression = { $_.LastAt } })
+}
+
+function Show-Standings([int]$CarId) {
+    $rows = @(Get-Standings)
+    if ($rows.Count -eq 0) { Send-Chat $CarId 'No race laps yet.'; return }
+    $i = 0
+    foreach ($r in ($rows | Select-Object -First 10)) { $i++; Send-Chat $CarId "$i. $($r.Name)  $($r.Laps - $r.Pen)  ($($r.Laps) driven - $($r.Pen) penalty)" }
+}
+
+# ---------------------------------------------------------------- in-game leaderboard app
+# ~GK1|H|seq|phase|row count|forced break (0/1)      phase: W = no race, R = racing, F = final result
+# ~GK1|R|seq|first row|car,laps,penalty,break,name;...   break: n = not yet, b<sec> = on it, d = done, m = missed
+function Get-BoardMessages {
+    $phase = if ($script:curType -ne 3) { 'W' } elseif ($script:raceDone) { 'F' } else { 'R' }
+    $rows = @()
+    if ($phase -ne 'W') {
+        $ids = @{}
+        foreach ($id in $script:cars.Keys) { $ids[[string]$script:cars[$id].Guid] = [int]$id }
+        $list = @(foreach ($g in $script:race.Keys) { $e = $script:race[$g]; [pscustomobject]@{ Id = $(if ($ids.ContainsKey($g)) { $ids[$g] } else { -1 }); Name = $e.Name; Laps = $e.Laps; Pen = $e.Pen; LastAt = $e.LastAt; E = $e } })
+        $list += @(foreach ($id in $script:cars.Keys) { $c = $script:cars[$id]; if ($c.Guid -and -not $script:race.ContainsKey($c.Guid)) { [pscustomobject]@{ Id = [int]$id; Name = $c.Name; Laps = 0; Pen = 0; LastAt = [datetime]::MaxValue; E = $null } } })
+        $rows = @($list | Sort-Object @{ Expression = { $_.Laps - $_.Pen }; Descending = $true }, @{ Expression = { $_.LastAt } }, @{ Expression = { $_.Id } } | ForEach-Object {
+            $b = ''
+            if ($script:breakOn) {
+                $b = 'n'
+                if ($_.E) {
+                    if ($_.E.BreakDone) { $b = 'd' } elseif ($_.E.BreakMissed) { $b = 'm' }
+                    elseif ($_.E.BreakStart) { $b = "b$([int][Math]::Max(0, $script:breakLen - ((Get-Date) - $_.E.BreakStart).TotalSeconds))" }
+                }
+            }
+            $n = ([string]$_.Name -replace '[,;|~\x00-\x1f]', ' ').Trim()
+            if ($n.Length -gt 18) { $n = $n.Substring(0, 18) }
+            "$($_.Id),$($_.Laps),$($_.Pen),$b,$n"
+        })
+    }
+    $script:boardSeq = ($script:boardSeq + 1) % 1000
+    "~GK1|H|$($script:boardSeq)|$phase|$($rows.Count)|$([int]$script:breakOn)"
+    for ($i = 0; $i -lt $rows.Count; $i += 4) {
+        "~GK1|R|$($script:boardSeq)|$i|$(@($rows | Select-Object -Skip $i -First 4) -join ';')"
+    }
+}
+
+function Send-Board([switch]$Force, [int]$Only = -1) {
+    if ($script:boardSubs.Count -eq 0) { return }
+    $msgs = @(Get-BoardMessages)
+    if ($Only -ge 0) { foreach ($m in $msgs) { Send-Chat $Only $m }; return }
+    # Only send when something changed (the app counts the break down itself), or every 30 seconds.
+    $sig = (@($msgs | ForEach-Object { $_ -replace '^(~GK1\|.)\|\d+', '$1' }) -join "`n") -replace ',b\d+,', ',b,'
+    if (-not $Force -and $sig -ceq $script:boardSig -and ((Get-Date) - $script:boardAt).TotalSeconds -lt 30) { return }
+    $script:boardSig = $sig; $script:boardAt = Get-Date
+    foreach ($id in @($script:boardSubs.Keys)) { foreach ($m in $msgs) { Send-Chat $id $m } }
+}
+
+function Complete-Race {
+    # Announce and save the official result once, when the race session ends.
+    if ($script:raceDone -or $script:curType -ne 3) { return }
+    $script:raceDone = $true
+    Send-Board -Force
+    $rows = @(Get-Standings)
+    if (-not $script:penOn -or $rows.Count -eq 0) { return }
+    $lines = @(); $i = 0
+    foreach ($r in $rows) { $i++; $lines += "$i. $($r.Name)  $($r.Laps - $r.Pen)  ($($r.Laps) driven - $($r.Pen) penalty)" }
+    Send-All 'OFFICIAL RESULT, penalty laps included:'
+    foreach ($l in ($lines | Select-Object -First 10)) { Send-All $l }
+    $dir = Join-Path $ServerDir 'results'
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $file = Join-Path $dir ('penalty_results_{0:yyyyMMdd_HHmmss}.txt' -f (Get-Date))
+    [IO.File]::WriteAllText($file, ((@('GridKeeper official result (laps driven - penalty laps)', '') + $lines) -join "`r`n") + "`r`n", $Utf8NoBom)
+    Write-Log "result saved: $file"
 }
 
 # ---------------------------------------------------------------- session switching
@@ -126,8 +314,30 @@ function Switch-To([int]$Type, [int]$ByCar) {
     if ($script:curIndex -lt 0) { Send-Chat $ByCar 'Still reading the session list, try again in a second.'; Request-SessionInfo -1; return }
     $steps = ($target - $script:curIndex + $script:sessionCount) % $script:sessionCount
     if ($steps -eq 0) { Send-Chat $ByCar "Already in $name. Use !restart to restart it."; return }
-    Send-All "Admin $(Get-CarName $ByCar): switching to $name..."
+    Send-All $(if ($ByCar -lt 0) { "Switching to $name..." } else { "Admin $(Get-CarName $ByCar): switching to $name..." })
     for ($i = 0; $i -lt $steps; $i++) { Add-Pending (1 + 3 * $i) 'next' $null }
+    $script:switchUntil = (Get-Date).AddSeconds(3 + 3 * $steps)
+}
+
+function Update-StartMode([datetime]$Now) {
+    if ($script:curIndex -lt 0) { return }
+    if ($Now -lt $script:switchUntil) { return }      # a switch is still going through
+    if ($script:homeType -gt 0 -and $script:curType -ne $script:homeType) { Switch-To $script:homeType -1; return }
+    if (-not $script:autoRace) { $script:raceAt = $null; return }
+    if ($script:curType -eq 3) {
+        # Everyone left: go back to the warm-up so people can join again.
+        if ($script:cars.Count -gt 0) { $script:raceHadCars = $true }
+        elseif ($script:raceHadCars) { $script:raceHadCars = $false; Switch-To 1 -1 }
+        return
+    }
+    if ($script:curType -ne 1 -or $script:cars.Count -eq 0) { $script:raceAt = $null; return }
+    if (-not $script:raceAt) {
+        $script:raceAt = $Now.AddSeconds($RaceWarmupSeconds); $script:raceWarned = ($RaceWarmupSeconds -le 60)
+        Send-All "Warm-up: the race starts in $($RaceWarmupSeconds / 60) minute(s). Admins can type !race to start now."
+    } elseif ($Now -ge $script:raceAt) { $script:raceAt = $null; Switch-To 3 -1 }
+    elseif (-not $script:raceWarned -and ($script:raceAt - $Now).TotalSeconds -le 60) {
+        $script:raceWarned = $true; Send-All 'The race starts in 1 minute.'
+    }
 }
 
 function Show-Top([int]$CarId) {
@@ -141,18 +351,19 @@ function Invoke-ChatCommand([int]$CarId, [string]$Text) {
     $parts = @($Text.Trim().Split(' ', [StringSplitOptions]::RemoveEmptyEntries))
     $cmd = $parts[0].ToLower()
     $arg = if ($parts.Count -gt 1) { $parts[1] } else { '' }
-    $adminCmds = '!practice', '!hotlap', '!qual', '!qualify', '!race', '!restart', '!next', '!limit', '!kick'
+    $adminCmds = '!practice', '!hotlap', '!qual', '!qualify', '!race', '!restart', '!next', '!limit', '!kick', '!penalty'
     if (($adminCmds -contains $cmd) -and -not (Test-Admin $CarId)) {
         Send-Chat $CarId 'That command is for server admins only.'; return
     }
     Write-Log "cmd from $(Get-CarName $CarId): $Text"
+    if ($cmd -eq '!board') { if ($CarId -ge 0) { $script:boardSubs[$CarId] = $true; Send-Board -Only $CarId }; return }
     switch ($cmd) {
         '!help' {
-            Send-Chat $CarId 'Commands: !incidents  !top  !help'
+            Send-Chat $CarId 'Commands: !incidents  !top  !standings  !break  !help'
             if (Test-Admin $CarId) {
                 Send-Chat $CarId 'Admin: !practice  !hotlap  !qual  !race  !restart  !next'
                 Send-Chat $CarId "Admin: !limit <n>  (race incident limit, 0 = off; now $($script:limit))"
-                Send-Chat $CarId 'Admin: !kick <name>'
+                Send-Chat $CarId 'Admin: !kick <name>   !penalty <name> <laps>  (use -1 to take a lap back)'
             }
         }
         '!incidents' {
@@ -162,16 +373,31 @@ function Invoke-ChatCommand([int]$CarId, [string]$Text) {
             else { Send-Chat $CarId 'The race incident limit is off.' }
         }
         '!top' { Show-Top $CarId }
-        '!practice' { $script:hotlap = $false; if ($script:curType -eq 1) { Send-All 'Hotlap mode off: normal practice.' } else { Switch-To 1 $CarId } }
+        { $_ -in '!standings', '!laps' } { Show-Standings $CarId }
+        '!break' { Start-Break $CarId }
+        '!penalty' {
+            # !penalty <name> <laps>   (negative gives laps back; works for people who dropped out)
+            $n = 0
+            if ($parts.Count -lt 3 -or -not [int]::TryParse($parts[-1], [ref]$n) -or $n -eq 0) { Send-Chat $CarId 'Usage: !penalty <name> <laps>   e.g. !penalty Sam 1  or  !penalty Sam -1'; return }
+            if ($script:curType -ne 3 -or $script:raceDone) { Send-Chat $CarId 'Penalty laps only work during a race.'; return }
+            $q = $parts[1..($parts.Count - 2)] -join ' '
+            foreach ($id in @($script:cars.Keys)) { [void](Get-RaceEntry $id) }
+            if ($q -match '^#(\d+)$') { $hits = @(Get-RaceEntry ([int]$Matches[1]) | Where-Object { $_ }) }
+            else { $hits = @($script:race.Values | Where-Object { $_.Name -like "*$q*" }) }
+            if ($hits.Count -ne 1) { Send-Chat $CarId "!penalty: $($hits.Count) players match '$q'. Be more specific."; return }
+            $e = $hits[0]; $e.Pen = [Math]::Max(0, $e.Pen + $n)
+            Send-All "$($e.Name): penalty laps now $($e.Pen), set by $(Get-CarName $CarId). Score $($e.Laps - $e.Pen)"
+        }
+        '!practice' { $script:hotlap = $false; $script:autoRace = $false; $script:homeType = 1; if ($script:curType -eq 1) { Send-All 'Hotlap mode off: normal practice.' } else { Switch-To 1 $CarId } }
         '!hotlap' {
-            $script:hotlap = $true; $script:best = @{}
+            $script:hotlap = $true; $script:autoRace = $false; $script:homeType = 1; $script:best = @{}
             if ($script:curType -eq 1) { Send-All 'HOTLAP mode: clean laps only, fastest lap is announced. Type !top for the leaderboard.' }
             else { Switch-To 1 $CarId }
         }
-        { $_ -in '!qual', '!qualify' } { $script:hotlap = $false; Switch-To 2 $CarId }
-        '!race' { $script:hotlap = $false; Switch-To 3 $CarId }
+        { $_ -in '!qual', '!qualify' } { $script:hotlap = $false; $script:autoRace = $false; $script:homeType = 2; Switch-To 2 $CarId }
+        '!race' { $script:hotlap = $false; $script:autoRace = ($script:mode -eq 'Race'); $script:homeType = 0; Switch-To 3 $CarId }
         '!restart' { Send-All "Admin $(Get-CarName $CarId): restarting this session..."; Add-Pending 1 'restart' $null }
-        '!next' { Send-All "Admin $(Get-CarName $CarId): skipping to the next session..."; Add-Pending 1 'next' $null }
+        '!next' { $script:homeType = 0; $script:autoRace = $false; Send-All "Admin $(Get-CarName $CarId): skipping to the next session..."; Add-Pending 1 'next' $null }
         '!limit' {
             $n = 0
             if (-not [int]::TryParse($arg, [ref]$n) -or $n -lt 0) { Send-Chat $CarId "Usage: !limit <number>  (0 = off). Now: $($script:limit)"; return }
@@ -209,12 +435,29 @@ function Handle-Packet([byte[]]$Data) {
             $idx = [int]$br.ReadByte(); $curIdx = [int]$br.ReadByte(); $count = [int]$br.ReadByte()
             [void](Read-StrW $br); [void](Read-Str $br); [void](Read-Str $br)   # server name, track, layout
             $name = Read-Str $br; $stype = [int]$br.ReadByte()
+            if ($type -eq $NEW_SESSION) { Complete-Race }      # still the old session here
             if ($count -gt 0) { $script:sessionCount = $count }
             $script:typeToIndex[$stype] = $idx
-            if ($idx -eq $curIdx) { $script:curIndex = $idx; $script:curType = $stype; $script:curName = $name }
+            if ($idx -eq $curIdx) {
+                $script:curIndex = $idx; $script:curType = $stype; $script:curName = $name
+                if ($stype -eq 3) {
+                    [void]$br.ReadBytes(8)                 # time, laps, wait time, temperatures
+                    [void](Read-Str $br)                   # weather
+                    $script:raceStart = (Get-Date).AddMilliseconds(-$br.ReadInt32())   # negative until the green light
+                }
+            }
             if ($type -eq $NEW_SESSION) {
                 Write-Log "new session: $idx $name (type $stype)"
-                $script:incidents = @{}; $script:lastIncident = @{}
+                $script:incidents = @{}; $script:lastIncident = @{}; $script:raceHadCars = $false
+                $script:race = @{}; $script:raceDone = $false; $script:breakStage = 0
+                $p = New-Packet $REALTIME_POS
+                $p.AddRange([BitConverter]::GetBytes([uint16]$(if ($script:breakOn -and $stype -eq 3) { 1000 } else { 0 }))); Send-Packet $p
+                if ($stype -eq 3 -and $script:breakOn) {
+                    Add-Pending 8 'say' "FORCED BREAK: $($s.breakMinutes) minutes, you choose when. Start it between minute $($s.breakFirst) and $($script:breakTo / 60): park in the pits and type !break."
+                }
+                if ($stype -eq 3 -and $script:penOn) {
+                    Add-Pending 6 'say' "PENALTY LAPS ON: off track +$($s.penOffTrack), car contact +$($s.penCarHit), wall +$($s.penWallHit)$(if ($s.penBySpeed) { ', x2 or x3 for hard hits' }). Score = laps driven - penalties. !standings shows it."
+                }
                 if ($stype -eq 3 -and $script:limit -gt 0) {
                     Add-Pending 5 'say' "RACE: incident limit is $($script:limit) (car contact, wall hits, track cuts). Reach it and you are out. !incidents shows yours."
                 } elseif ($stype -eq 1 -and $script:hotlap) {
@@ -224,12 +467,12 @@ function Handle-Packet([byte[]]$Data) {
         }
         $NEW_CONNECTION {
             $c = Read-Connection $br
-            $script:cars[$c.Id] = $c
+            $script:cars[$c.Id] = $c; $script:boardSubs.Remove($c.Id)
             Write-Log "connect: car $($c.Id) $($c.Name) $($c.Guid)"
         }
         $CONNECTION_CLOSED {
             $c = Read-Connection $br
-            $script:cars.Remove($c.Id)
+            $script:cars.Remove($c.Id); $script:speeds.Remove($c.Id); $script:boardSubs.Remove($c.Id)
             Write-Log "disconnect: car $($c.Id) $($c.Name)"
         }
         $CAR_INFO {
@@ -246,7 +489,9 @@ function Handle-Packet([byte[]]$Data) {
                 Add-Pending 3 'kick' $id
                 return
             }
-            Send-Chat $id 'Welcome! Type !help for server commands.'
+            Send-Chat $id 'Welcome to GridKeeper! Type !help for server commands.'
+            if ($script:curType -eq 1 -and $script:hotlap) { Send-Chat $id 'HOTLAP mode: clean laps only. Type !top for the leaderboard.' }
+            if ($script:raceAt) { Send-Chat $id "Warm-up: the race starts in about $([int][Math]::Max(0, ($script:raceAt - (Get-Date)).TotalSeconds)) seconds." }
             if ($script:curType -eq 3 -and $script:limit -gt 0) { Send-Chat $id "Race incident limit: $($script:limit)." }
         }
         $CHAT {
@@ -257,8 +502,15 @@ function Handle-Packet([byte[]]$Data) {
         }
         $LAP_COMPLETED {
             $id = [int]$br.ReadByte(); $ms2 = [long]$br.ReadUInt32(); $cuts = [int]$br.ReadByte()
+            if ($script:curType -eq 3 -and -not $script:raceDone) {
+                $e = Get-RaceEntry $id
+                if ($e) { $e.Laps++; $e.LastAt = Get-Date; if ($e.BreakStart) { Stop-Break $e 'finished a lap during the break' } }
+            }
             if ($cuts -gt 0) {
-                if ($script:curType -eq 3) { Add-Incident $id "$cuts track cut(s)" $cuts }
+                if ($script:curType -eq 3) {
+                    Add-Incident $id "$cuts track cut(s)" $cuts
+                    Add-Penalty $id "off track x$cuts" ($cuts * [int]$s.penOffTrack)
+                }
                 elseif ($script:curType -eq 1 -and $script:hotlap) { Send-Chat $id "Lap invalid ($cuts cut(s)): $(Format-Lap $ms2)" }
                 return
             }
@@ -279,9 +531,25 @@ function Handle-Packet([byte[]]$Data) {
             if ($ev -eq $CE_COLLISION_WITH_CAR) { $other = [int]$br.ReadByte() }
             $speed = $br.ReadSingle()
             if ($script:curType -ne 3 -or $speed -lt 5) { return }
+            if ($script:penOn -and $speed -ge [int]$s.penMinSpeed -and (Test-Debounced $id '|pen')) {
+                if ($ev -eq $CE_COLLISION_WITH_CAR) { Add-Penalty $id "contact with $(Get-CarName $other) at $([int]$speed) km/h" (Get-HitLaps $s.penCarHit $speed) }
+                else { Add-Penalty $id "hit a wall/barrier at $([int]$speed) km/h" (Get-HitLaps $s.penWallHit $speed) }
+            }
             if (-not (Test-Debounced $id)) { return }
             if ($ev -eq $CE_COLLISION_WITH_CAR) { Add-Incident $id "contact with $(Get-CarName $other)" }
             else { Add-Incident $id 'hit a wall/barrier' }
+        }
+        $CAR_UPDATE {
+            $id = [int]$br.ReadByte(); [void]$br.ReadBytes(12)
+            $vx = $br.ReadSingle(); $vy = $br.ReadSingle(); $vz = $br.ReadSingle()
+            $kmh = 3.6 * [Math]::Sqrt($vx * $vx + $vy * $vy + $vz * $vz)
+            $script:speeds[$id] = $kmh
+            $c = $script:cars[$id]; if (-not $c) { return }
+            $e = $script:race[$c.Guid]
+            if (-not $e -or -not $e.BreakStart) { return }
+            if ($kmh -le 10) { $e.MovedAt = $null }
+            elseif (-not $e.MovedAt) { $e.MovedAt = Get-Date; Send-Chat $id "You are on a break ($(Get-BreakText $e)). Stop within 10 seconds or it is cancelled." }
+            elseif (((Get-Date) - $e.MovedAt).TotalSeconds -ge 10) { Stop-Break $e 'drove off early' }
         }
         $PANEL_COMMAND {
             $txt = (Read-StrW $br).Trim()
@@ -290,12 +558,12 @@ function Handle-Packet([byte[]]$Data) {
             else { Send-All "[Host] $txt" }
         }
         $ERROR_MSG { Write-Log "server error: $(Read-StrW $br)" }
-        $END_SESSION { Write-Log 'session ended' }
+        $END_SESSION { Write-Log 'session ended'; Complete-Race }
     }
 }
 
 # ---------------------------------------------------------------- main loop
-Write-Log "plugin started (listen $($s.pluginPort), server $($s.pluginServerPort), limit $($script:limit), admins $($script:admins.Count))"
+Write-Log "plugin started (listen $($s.pluginPort), server $($s.pluginServerPort), limit $($script:limit), admins $($script:admins.Count), mode $($script:mode))"
 Request-SessionInfo -1
 for ($i = 0; $i -lt 3; $i++) { Request-SessionInfo $i }
 for ($i = 0; $i -lt [int]$s.maxClients; $i++) { Request-CarInfo $i }
@@ -308,7 +576,15 @@ while ($true) {
         $lastCheck = $now
         if (-not (Get-Process -Id $ServerPid -ErrorAction SilentlyContinue)) { Write-Log 'server stopped, plugin exiting'; break }
     }
-    if (-not $lastState -or ($now - $lastState).TotalSeconds -ge 2) { $lastState = $now; Write-State }
+    if (-not $lastState -or ($now - $lastState).TotalSeconds -ge 2) {
+        $lastState = $now; Write-State
+        try { Send-Board } catch { Write-Log "leaderboard error: $($_.Exception.Message)" }
+    }
+    if ($script:breakOn -and (-not $lastBreak -or ($now - $lastBreak).TotalSeconds -ge 1)) {
+        $lastBreak = $now
+        try { Update-Breaks $now } catch { Write-Log "break error: $($_.Exception.Message)" }
+    }
+    try { Update-StartMode $now } catch { Write-Log "start mode error: $($_.Exception.Message)" }
     for ($i = $script:pending.Count - 1; $i -ge 0; $i--) {
         $p = $script:pending[$i]
         if ($p.At -le $now) {

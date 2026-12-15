@@ -97,6 +97,15 @@ try {
     $cmd = ". '$($common -replace "'", "''")'; `$s = Get-Settings; `$s.acPath = '$($ac -replace "'", "''")'; Save-Settings `$s"
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command $cmd | Out-Null
 
+    # ---- GridKeeper.exe: a tiny launcher with the logo, compiled here from launcher\GridKeeper.cs
+    $exe = Join-Path $dir 'GridKeeper.exe'
+    try { & (Join-Path $dir 'launcher\build.ps1') } catch { Say "Could not build GridKeeper.exe ($($_.Exception.Message)). GridKeeper.bat works the same." Yellow }
+
+    # ---- in-game leaderboard app: into this PC's game, plus a zip to send to friends
+    $cmd = ". '$($common -replace "'", "''")'; [void](Export-LeaderboardApp); [void](Install-LeaderboardApp '$($ac -replace "'", "''")')"
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command $cmd
+    if ($LASTEXITCODE -ne 0) { Say 'Could not set up the in-game leaderboard app. Everything else works without it.' Yellow }
+
     # ---- 7. shortcuts (Desktop + Start menu) with the GridKeeper icon
     $panel = Join-Path $dir 'scripts\panel.ps1'
     $icon = Join-Path $dir 'branding\gridkeeper.ico'
@@ -106,8 +115,12 @@ try {
     foreach ($p in $places) {
         New-Item -ItemType Directory -Force -Path $p | Out-Null
         $lnk = $sh.CreateShortcut((Join-Path $p 'GridKeeper.lnk'))
-        $lnk.TargetPath = (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')
-        $lnk.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File `"$panel`""
+        if (Test-Path -LiteralPath $exe) {
+            $lnk.TargetPath = $exe; $lnk.Arguments = ''
+        } else {
+            $lnk.TargetPath = (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')
+            $lnk.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File `"$panel`""
+        }
         $lnk.WorkingDirectory = $dir
         $lnk.IconLocation = "$icon,0"
         $lnk.WindowStyle = 7

@@ -18,6 +18,8 @@
 - **Session control with a confirm step:** Practice, Hotlap, Qualifying, Race or Restart. Pick one, then confirm.
 - **In-game chat commands** for admins: `!practice !hotlap !qual !race !restart !next !limit !kick`.
 - **Race incident limit:** car contact, wall hits and track cuts count. Players get warned and are removed at the limit.
+- **Start modes:** Free roam, Practice, Hotlap, Qualifying, Race (warm-up, then race) or a full Race weekend, with adjustable practice, qualifying and race length (laps or minutes).
+- **Endurance / Lemons mode:** going off track or hitting things costs penalty laps, more for harder hits. Optional forced break: each driver picks when, parks and types `!break`. Score = laps driven - penalty laps, with `!standings`, admin corrections and a saved result. Also fuel, tyre wear, finish time, late joining and an extra lap. The game's own leaderboard can't show penalties, so there is an in-game app for it (below).
 - **Hotlap mode:** clean laps only, fastest lap announced to everyone, `!top` leaderboard.
 - **Invite friends in one click:** a ready-to-send message with your address, track, cars, setup steps and a one-click join link.
 - **Private by design:** the server only accepts Tailscale (100.x) addresses and is never listed in the public lobby.
@@ -69,15 +71,25 @@ In Tailscale's access controls, give shared users only the AC ports. The **Copy 
 ]
 ```
 
+## In-game leaderboard
+
+A small Assetto Corsa app that shows everyone's laps driven, penalty laps, score and forced break live, and the winner at the end. It needs [Custom Shaders Patch](https://acstuff.club/patch/).
+
+- **Host:** installed into your game automatically. **Getting started & invite → Leaderboard app...** makes `GridKeeper Leaderboard.zip` for your friends.
+- **Friends:** drag the zip onto Content Manager and install it, or copy `app/leaderboard/GridKeeper` into `assettocorsa/apps/lua`.
+- In the game, open **GridKeeper Leaderboard** from the app bar. It finds the server by itself.
+
+It's optional: players without it still have `!standings`.
+
 ## Chat commands
 
 | Everyone | Admins (Steam IDs in `adminGuids`; your own is added automatically) |
 |---|---|
-| `!help` `!incidents` `!top` | `!practice` `!hotlap` `!qual` `!race` `!restart` `!next` `!limit <n>` `!kick <name>` |
+| `!help` `!incidents` `!top` `!standings` `!break` | `!practice` `!hotlap` `!qual` `!race` `!restart` `!next` `!limit <n>` `!kick <name>` `!penalty <name> <laps>` |
 
 ## Command line (Windows)
 
-`GridKeeper.bat` opens the panel when double-clicked. With an option it runs without the window:
+Double-click `GridKeeper.exe` for the panel (the installer builds it on your PC from `launcher/GridKeeper.cs`). `GridKeeper.bat` does the same, and with an option it runs without the window:
 
 ```
 GridKeeper.bat start | stop | restart | status | copy | invite | console
@@ -103,7 +115,11 @@ gridkeeper tracks touge                     # search, same filters as Windows
 gridkeeper cars class:drift 'bhp>300'
 gridkeeper set track pk_akina akina_downhill
 gridkeeper set cars ks_toyota_ae86_drift bmw_m3_e30
-gridkeeper set players 16 | mode race | laps 10 | time evening | limit 8
+gridkeeper set players 16 | mode free|practice|hotlap|qual|race|weekend | practicetime 15 | qualtime 10 | racetime 20 | laps 10 | time evening | limit 8
+gridkeeper set preset lemons                # or: penalties on | offtrack 1 | carhit 2 | wallhit 1 | hitspeed 15 | hardhits on
+                                            #     break 15 | breakfirst 30 | breaklast 30 | breakpenalty 10
+                                            #     fuel 150 | tyrewear 100 | finishtime 5 | latejoin on | extralap on
+gridkeeper penalty Sam -1                   # give a penalty lap back
 gridkeeper session race | hotlap | qual | practice | restart
 gridkeeper say "5 minutes to race start"
 gridkeeper players | invite | address | logs plugin -f

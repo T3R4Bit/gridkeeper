@@ -1,5 +1,5 @@
 # GridKeeper - Assetto Corsa server control panel: Setup (track/cars/settings), Server (start/stop, players, session
-# controls, chat) and Logs. Launched by "GridKeeper.bat".
+# controls, chat) and Logs. Launched by GridKeeper.exe or GridKeeper.bat.
 
 # Startup log, so a launch that fails silently (hidden window) leaves a trace.
 $PanelLog = Join-Path (Split-Path -Parent $PSScriptRoot) 'server\logs\panel.log'
@@ -270,29 +270,103 @@ try {
     [void](Add-Ctl Label 756 $y 228 18 'Mode')
     $cmbMode = Add-Ctl ComboBox 756 ($y + 18) 228 24; $cmbMode.DropDownStyle = 'DropDownList'
     foreach ($m in $Modes) { [void]$cmbMode.Items.Add($m) }; $y += 50
-    [void](Add-Ctl Label 756 $y 228 18 'Race laps')
-    $numLaps = Add-Ctl NumericUpDown 756 ($y + 18) 80 24; $numLaps.Minimum = 1; $numLaps.Maximum = 200; $numLaps.Value = [Math]::Min(200, [Math]::Max(1, [int]$s.raceLaps)); $y += 50
+    [void](Add-Ctl Label 756 $y 112 18 'Practice (min)')
+    $numPrac = Add-Ctl NumericUpDown 756 ($y + 18) 80 24; $numPrac.Minimum = 1; $numPrac.Maximum = 600; $numPrac.Value = [Math]::Min(600, [Math]::Max(1, [int]$s.practiceMinutes))
+    [void](Add-Ctl Label 872 $y 112 18 'Qualify (min)')
+    $numQual = Add-Ctl NumericUpDown 872 ($y + 18) 80 24; $numQual.Minimum = 1; $numQual.Maximum = 600; $numQual.Value = [Math]::Min(600, [Math]::Max(1, [int]$s.qualifyMinutes)); $y += 50
+    $cmbRaceBy = Add-Ctl ComboBox 756 ($y + 18) 108 24; $cmbRaceBy.DropDownStyle = 'DropDownList'
+    [void](Add-Ctl Label 756 $y 228 18 'Race length')
+    [void]$cmbRaceBy.Items.Add('Laps'); [void]$cmbRaceBy.Items.Add('Minutes')
+    $numRace = Add-Ctl NumericUpDown 872 ($y + 18) 80 24; $numRace.Minimum = 1; $numRace.Maximum = 600; $y += 50
+    if ([int]$s.raceMinutes -gt 0) { $cmbRaceBy.SelectedIndex = 1; $numRace.Value = [Math]::Min(600, [int]$s.raceMinutes) }
+    else { $cmbRaceBy.SelectedIndex = 0; $numRace.Value = [Math]::Min(600, [Math]::Max(1, [int]$s.raceLaps)) }
     [void](Add-Ctl Label 756 $y 228 18 'Time of day')
     $cmbTime = Add-Ctl ComboBox 756 ($y + 18) 228 24; $cmbTime.DropDownStyle = 'DropDownList'
     foreach ($k in $TimeOfDayAngles.Keys) { [void]$cmbTime.Items.Add($k) }; $y += 50
     [void](Add-Ctl Label 756 $y 228 18 'Weather')
     $cmbWeather = Add-Ctl ComboBox 756 ($y + 18) 228 24; $cmbWeather.DropDownStyle = 'DropDownList'
     foreach ($w in Get-WeatherList $s.acPath) { [void]$cmbWeather.Items.Add($w) }; $y += 50
-    [void](Add-Ctl Label 756 $y 228 18 'Damage %  (0 = off)')
-    $numDmg = Add-Ctl NumericUpDown 756 ($y + 18) 80 24; $numDmg.Minimum = 0; $numDmg.Maximum = 100; $numDmg.Value = [Math]::Min(100, [Math]::Max(0, [int]$s.damage)); $y += 50
-    [void](Add-Ctl Label 756 $y 228 18 'Race incident limit  (0 = off)')
-    $numInc = Add-Ctl NumericUpDown 756 ($y + 18) 80 24; $numInc.Minimum = 0; $numInc.Maximum = 99; $numInc.Value = [Math]::Min(99, [Math]::Max(0, [int]$s.raceIncidentLimit)); $y += 46
+    [void](Add-Ctl Label 756 $y 112 18 'Damage %')
+    $numDmg = Add-Ctl NumericUpDown 756 ($y + 18) 80 24; $numDmg.Minimum = 0; $numDmg.Maximum = 100; $numDmg.Value = [Math]::Min(100, [Math]::Max(0, [int]$s.damage))
+    [void](Add-Ctl Label 872 $y 112 18 'Incident limit')
+    $numInc = Add-Ctl NumericUpDown 872 ($y + 18) 80 24; $numInc.Minimum = 0; $numInc.Maximum = 99; $numInc.Value = [Math]::Min(99, [Math]::Max(0, [int]$s.raceIncidentLimit)); $y += 46
 
     $cmbMode.SelectedItem = $s.mode; if ($cmbMode.SelectedIndex -lt 0) { $cmbMode.SelectedIndex = 0 }
     $cmbTime.SelectedItem = $s.timeOfDay; if ($cmbTime.SelectedIndex -lt 0) { $cmbTime.SelectedIndex = 2 }
     $cmbWeather.SelectedItem = $s.weather; if ($cmbWeather.SelectedIndex -lt 0) { $cmbWeather.SelectedIndex = 0 }
 
-    $lblHint = Add-Ctl Label 756 ($y + 4) 228 40 'Sol weathers (sol_...) need the Sol mod on every player''s PC.'
+    $lblHint = Add-Ctl Label 756 ($y + 4) 228 56 '0 = off. Weathers named sol_... need the Sol mod on every PC.'
     $lblHint.ForeColor = $gray
 
     $chkStock = Add-Ctl CheckBox 8 560 600 22 'Only show stock (Kunos) content, so friends won''t need any mods'
-    $lblSetupNote = Add-Ctl Label 8 590 600 22 'If the server is running, Save asks before restarting it.'
+    $lblSetupNote = Add-Ctl Label 8 590 490 22 'If the server is running, Save asks before restarting it.'
     $lblSetupNote.ForeColor = $gray
+    $showModeHelp = { $lblSetupNote.Text = $ModeHelp[[string]$cmbMode.SelectedItem]; $numPrac.Enabled = ([string]$cmbMode.SelectedItem -ne 'Free roam') }
+    $cmbMode.add_SelectedIndexChanged($showModeHelp)
+    & $showModeHelp
+    # ---- Endurance / Lemons window. Values wait in $script:endu until Save.
+    $script:endu = @{}
+    foreach ($k in 'penaltyLaps', 'penOffTrack', 'penCarHit', 'penWallHit', 'penMinSpeed', 'penBySpeed', 'breakMinutes', 'breakFirst', 'breakLast', 'breakPenalty', 'fuelRate', 'tyreWear', 'raceOverMinutes', 'raceOpenJoin', 'raceExtraLap') { $script:endu[$k] = $s[$k] }
+    $btnEndu = Add-Ctl Button 508 580 172 34 'Endurance / Lemons...'
+    function New-EnduranceDialog {
+        $d = New-Object System.Windows.Forms.Form
+        $d.Text = 'Endurance / Lemons'; $d.Font = $form.Font; $d.Icon = $form.Icon
+        $d.FormBorderStyle = 'FixedDialog'; $d.MaximizeBox = $false; $d.MinimizeBox = $false; $d.ShowInTaskbar = $false
+        $d.StartPosition = 'CenterParent'; $d.ClientSize = New-Object System.Drawing.Size(440, 634)
+        $saved = $script:parent; $script:parent = $d
+        $ui = @{}
+        $b = Add-Ctl Button 16 12 408 34 'Fill in the Lemons preset (2 hour race)'; $ui.preset = $b
+        $c = Add-Ctl CheckBox 16 58 408 24 'Penalty laps: score = laps driven - penalty laps'; $c.Font = $bold; $ui.penaltyLaps = $c
+        $y = 90
+        foreach ($r in @(
+            @('penOffTrack', 'Laps per off-track (track cut)', 0, 20), @('penCarHit', 'Laps per car contact (both drivers)', 0, 20),
+            @('penWallHit', 'Laps per wall or barrier hit', 0, 20), @('penMinSpeed', 'Ignore hits slower than (km/h)', 5, 200),
+            @('breakMinutes', 'Forced break, minutes (0 = off)', 0, 120), @('breakFirst', 'No break in the first (minutes)', 0, 600),
+            @('breakLast', 'No break in the last (minutes)', 0, 600), @('breakPenalty', 'Penalty laps for skipping the break', 0, 200),
+            @('fuelRate', 'Fuel use %', 0, 500), @('tyreWear', 'Tyre wear %', 0, 500), @('raceOverMinutes', 'Minutes to finish after the winner', 1, 60))) {
+            [void](Add-Ctl Label 34 ($y + 3) 290 22 $r[1])
+            $n = Add-Ctl NumericUpDown 334 $y 90 24; $n.Minimum = $r[2]; $n.Maximum = $r[3]; $ui[$r[0]] = $n; $y += 32
+        }
+        $ui.penBySpeed = Add-Ctl CheckBox 16 $y 408 24 'Harder hits cost more (40+ km/h x2, 80+ x3)'; $y += 28
+        $ui.raceOpenJoin = Add-Ctl CheckBox 16 $y 408 24 'Let people join while the race is running'; $y += 28
+        $ui.raceExtraLap = Add-Ctl CheckBox 16 $y 408 24 'One extra lap when a timed race runs out'; $y += 34
+        $n = Add-Ctl Label 16 $y 408 38 'The game''s leaderboard ignores penalties. The real score is on the Server tab and in chat: !standings'; $n.ForeColor = $gray
+        $ok = Add-Ctl Button 222 592 98 32 'OK'; $ok.DialogResult = 'OK'; $d.AcceptButton = $ok; $ui.ok = $ok
+        $cancel = Add-Ctl Button 326 592 98 32 'Cancel'; $cancel.DialogResult = 'Cancel'; $d.CancelButton = $cancel
+        $script:parent = $saved
+        $script:enduUi = $ui; $script:enduPreset = $false
+        Set-EnduranceUi $script:endu
+        $b.add_Click({
+            Set-EnduranceUi @{ penaltyLaps = $true; penOffTrack = 1; penCarHit = 1; penWallHit = 1; penMinSpeed = 15; penBySpeed = $true; breakMinutes = 15; breakFirst = 30; breakLast = 30; breakPenalty = 10; fuelRate = 100; tyreWear = 100; raceOverMinutes = 5; raceOpenJoin = $true; raceExtraLap = $true }
+            $script:enduPreset = $true
+            $script:enduUi.preset.Text = 'Lemons preset filled in: press OK to use it'
+        })
+        return $d
+    }
+    function Set-EnduranceUi($v) {
+        foreach ($k in $v.Keys) {
+            $c = $script:enduUi[$k]
+            if ($c -is [System.Windows.Forms.CheckBox]) { $c.Checked = [bool]$v[$k] }
+            else { $c.Value = [Math]::Min($c.Maximum, [Math]::Max($c.Minimum, [int]$v[$k])) }
+        }
+    }
+    function Save-EnduranceUi {
+        foreach ($k in @($script:endu.Keys)) {
+            $c = $script:enduUi[$k]
+            $script:endu[$k] = if ($c -is [System.Windows.Forms.CheckBox]) { [bool]$c.Checked } else { [int]$c.Value }
+        }
+        if ($script:enduPreset) {
+            # The preset also sets the matching fields on this tab.
+            $cmbMode.SelectedItem = 'Race weekend'; $numPrac.Value = 30; $numQual.Value = 15
+            $cmbRaceBy.SelectedIndex = 1; $numRace.Value = 120; $numDmg.Value = 20; $numInc.Value = 0
+        }
+        $lblSetupNote.Text = 'Endurance settings ready. Press Save to apply them.'
+    }
+    $btnEndu.add_Click({
+        $d = New-EnduranceDialog
+        if ($d.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) { Save-EnduranceUi }
+        $d.Dispose()
+    })
     $btnExportLinux = Add-Ctl Button 688 580 168 34 'Export Linux pack...'
     $btnExportLinux.add_Click({
         $dlg = New-Object System.Windows.Forms.SaveFileDialog
@@ -495,12 +569,16 @@ try {
     $h = Add-Ctl Label 12 158 300 22 'Players online'; $h.Font = $bold
     $lvPlayers = Add-Ctl ListView 12 182 600 380
     $lvPlayers.View = 'Details'; $lvPlayers.FullRowSelect = $true; $lvPlayers.MultiSelect = $false; $lvPlayers.HideSelection = $false
-    [void]$lvPlayers.Columns.Add('Driver', 190)
-    [void]$lvPlayers.Columns.Add('Car', 230)
-    [void]$lvPlayers.Columns.Add('Incidents', 75)
-    [void]$lvPlayers.Columns.Add('Best lap', 80)
+    [void]$lvPlayers.Columns.Add('Driver', 125)
+    [void]$lvPlayers.Columns.Add('Car', 122)
+    [void]$lvPlayers.Columns.Add('Incidents', 76)
+    [void]$lvPlayers.Columns.Add('Best lap', 68)
+    [void]$lvPlayers.Columns.Add('Race score', 100)
+    [void]$lvPlayers.Columns.Add('Break', 80)
     $btnKick = Add-Ctl Button 12 568 160 30 'Kick selected player'
-    $lblPlayersNote = Add-Ctl Label 182 574 430 22 ''
+    $btnPenAdd = Add-Ctl Button 178 568 108 30 '+1 penalty'
+    $btnPenSub = Add-Ctl Button 292 568 108 30 '-1 penalty'
+    $lblPlayersNote = Add-Ctl Label 408 574 206 22 ''
     $lblPlayersNote.ForeColor = $gray
 
     # ---- Session selector: pick one, then Confirm. Nothing changes until Confirm.
@@ -645,13 +723,15 @@ try {
                 $inc = if ($st.limit -gt 0) { "$($pl.incidents) / $($st.limit)" } else { "$($pl.incidents)" }
                 $it = New-Object System.Windows.Forms.ListViewItem([string]$pl.name)
                 [void]$it.SubItems.Add([string]$carName); [void]$it.SubItems.Add($inc); [void]$it.SubItems.Add([string]$pl.best)
+                $score = if ($st.sessionType -ne 3) { '' } elseif ($st.penalties -or $pl.penalty) { "$($pl.laps - $pl.penalty)  ($($pl.laps) - $($pl.penalty))" } else { "$([int]$pl.laps)" }
+                [void]$it.SubItems.Add($score); [void]$it.SubItems.Add([string]$pl.break)
                 $it.Tag = [int]$pl.car
                 [void]$lvPlayers.Items.Add($it)
                 if ($null -ne $selCar -and $selCar -eq $it.Tag) { $it.Selected = $true }
             }
         }
         $lvPlayers.EndUpdate()
-        $lblPlayersNote.Text = if (-not $running) { '' } elseif ($lvPlayers.Items.Count -eq 0) { 'Nobody connected yet. Updates every 2 seconds.' } else { 'Updates every 2 seconds.' }
+        $lblPlayersNote.Text = if (-not $running) { '' } elseif ($lvPlayers.Items.Count -eq 0) { 'Nobody connected yet.' } else { 'Updates every 2 seconds.' }
     }
 
     function Invoke-Busy([scriptblock]$Work) {
@@ -721,6 +801,14 @@ try {
         if ((Show-Msg "Kick $($it.Text)?" 'Question' 'YesNo') -eq [System.Windows.Forms.DialogResult]::Yes) { Send-Panel "!kick #$($it.Tag)" }
     })
 
+    $penAction = {
+        param($sender, $e)
+        if ($lvPlayers.SelectedItems.Count -eq 0) { [void](Show-Msg 'Select a player in the list first.' 'Warning'); return }
+        if (-not $script:lastState -or $script:lastState.sessionType -ne 3) { [void](Show-Msg 'Penalty laps only work during a race.' 'Warning'); return }
+        Send-Panel "!penalty #$($lvPlayers.SelectedItems[0].Tag) $(if ($sender -eq $btnPenAdd) { 1 } else { -1 })"
+    }
+    $btnPenAdd.add_Click($penAction); $btnPenSub.add_Click($penAction)
+
     # =================================================================== GETTING STARTED TAB
     $script:parent = $pgStart
     $okColor = $green
@@ -768,7 +856,10 @@ try {
     $btnStartCopyInvite.Font = $bold
     $btnStartCopyAddr = Add-Ctl Button 696 518 140 34 'Copy address only'
     $btnOpenFriends = Add-Ctl Button 842 518 144 34 'Open friends file'
-    $lblInvFoot = Add-Ctl Label 500 560 486 40 'New friends also need your Tailscale share invite from step 3, or the address won''t work for them. Send both.'
+    $btnBoardZip = Add-Ctl Button 500 556 190 30 'Leaderboard app...'
+    $lblBoard = Add-Ctl Label 698 562 288 22 'Live race score, shown inside the game.'
+    $lblBoard.ForeColor = $gray
+    $lblInvFoot = Add-Ctl Label 500 592 486 34 'New friends also need your Tailscale share link (step 3). Send both.'
     $lblInvFoot.ForeColor = [System.Drawing.Color]::DarkOrange
 
     function Get-AccessRulesText {
@@ -821,6 +912,14 @@ try {
     $btnShare.add_Click({ Start-Process 'https://login.tailscale.com/admin/machines' })
     $btnCopyRules.add_Click({ Copy-Text (Get-AccessRulesText) $btnCopyRules; $script:rulesCopied = $true })
     $btnOpenAcl.add_Click({ Start-Process 'https://login.tailscale.com/admin/acls' })
+    $btnBoardZip.add_Click({
+        try {
+            $zip = Export-LeaderboardApp
+            $dst = Install-LeaderboardApp (Get-Settings).acPath
+            Start-Process explorer.exe -ArgumentList "/select,`"$zip`""
+            [void](Show-Msg "Send `"$(Split-Path $zip -Leaf)`" to your friends. They drag it onto Content Manager and install it.`n`nIt is also installed in your own game. In the race, open GridKeeper Leaderboard from the app bar on the right. Needs Custom Shaders Patch.")
+        } catch { [void](Show-Msg "Could not prepare the leaderboard app: $($_.Exception.Message)" 'Error') }
+    })
     $btnGoServer.add_Click({ $tabs.SelectedTab = $pgServer })
     $btnStartCopyInvite.add_Click({ $cur = Get-Settings; $txtInvite.Text = (Get-InviteText $cur) -replace "`r?`n", "`r`n"; Copy-Text $txtInvite.Text $btnStartCopyInvite })
     $btnStartCopyAddr.add_Click({ Update-JoinAddress -Force; Copy-Text $script:joinAddr $btnStartCopyAddr })
@@ -903,15 +1002,20 @@ try {
             $cur.password = $txtPw.Text.Trim()
             $cur.maxClients = [int]$numMax.Value
             $cur.mode = [string]$cmbMode.SelectedItem
-            $cur.raceLaps = [int]$numLaps.Value
+            $cur.practiceMinutes = [int]$numPrac.Value
+            $cur.qualifyMinutes = [int]$numQual.Value
+            if ($cmbRaceBy.SelectedIndex -eq 1) { $cur.raceMinutes = [int]$numRace.Value }
+            else { $cur.raceMinutes = 0; $cur.raceLaps = [int]$numRace.Value }
             $cur.timeOfDay = [string]$cmbTime.SelectedItem
             $cur.weather = [string]$cmbWeather.SelectedItem
             $cur.damage = [int]$numDmg.Value
             $cur.raceIncidentLimit = [int]$numInc.Value
+            foreach ($k in @($script:endu.Keys)) { $cur[$k] = $script:endu[$k] }
 
             $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
             $r = Invoke-ApplySettings $cur
             Save-Settings $cur
+            & $showModeHelp
             $form.Cursor = [System.Windows.Forms.Cursors]::Default
             $numLiveLimit.Value = [Math]::Min(99, [int]$cur.raceIncidentLimit)
 

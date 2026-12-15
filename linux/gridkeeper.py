@@ -8,7 +8,7 @@ The car/track data comes from a "Linux pack" exported by GridKeeper on Windows
   gridkeeper tracks [search]        gridkeeper cars [search]
   gridkeeper set track <id> [layout]
   gridkeeper set cars <id> [<id> ...]
-  gridkeeper set <name|password|players|mode|laps|time|weather|damage|limit> <value>
+  gridkeeper set <name|password|players|mode|laps|practicetime|qualtime|racetime|time|weather|damage|limit> <value>
   gridkeeper show                   current settings
   gridkeeper address | invite       join address / ready-to-send invite message
   gridkeeper session practice|hotlap|qual|race|restart|next
@@ -39,14 +39,18 @@ STATE = os.path.join(LOGS, "plugin_state.json")
 TIME_OF_DAY = {"Morning (9:00)": -64, "Midday (13:00)": 0, "Afternoon (15:00)": 32, "Evening (17:30)": 72}
 TIME_ALIASES = {"morning": "Morning (9:00)", "midday": "Midday (13:00)", "noon": "Midday (13:00)",
                 "afternoon": "Afternoon (15:00)", "evening": "Evening (17:30)"}
-MODES = ["Free roam", "Race weekend"]
+MODES = ["Free roam", "Practice", "Hotlap", "Qualifying", "Race", "Race weekend"]
 
 DEFAULTS = {
     "serverName": "GridKeeper Server", "password": "", "adminPassword": "", "maxClients": 12,
     "mode": "Free roam", "raceLaps": 5, "timeOfDay": "Afternoon (15:00)", "weather": "3_clear",
     "damage": 0, "track": "magione", "layout": "", "cars": ["bmw_m3_e30"],
     "tcpPort": 9600, "udpPort": 9600, "httpPort": 8081, "publicAddress": "",
-    "raceIncidentLimit": 10, "qualifyMinutes": 10, "adminGuids": [],
+    "raceIncidentLimit": 10, "practiceMinutes": 10, "qualifyMinutes": 10, "raceMinutes": 0,
+    "penaltyLaps": False, "penOffTrack": 1, "penCarHit": 1, "penWallHit": 1, "penMinSpeed": 15, "penBySpeed": True,
+    "breakMinutes": 0, "breakFirst": 30, "breakLast": 30, "breakPenalty": 10,
+    "fuelRate": 100, "tyreWear": 100, "raceOverMinutes": 3, "raceOpenJoin": False, "raceExtraLap": False,
+    "adminGuids": [],
     "pluginPort": 11000, "pluginServerPort": 12000,
 }
 
@@ -172,7 +176,8 @@ def sync_content(track, cars):
 
 def write_server_files(s, track, cars, slots):
     angle = TIME_OF_DAY.get(s["timeOfDay"], 32)
-    race = s["mode"] == "Race weekend"
+    practice_min = 600 if s["mode"] in ("Free roam", "Race") else max(1, int(s["practiceMinutes"]))
+    race_min = max(0, int(s["raceMinutes"]))
     cfg = f"""[SERVER]
 NAME={clean(s['serverName'])}
 CARS={';'.join(c['id'] for c in cars)}
@@ -196,14 +201,15 @@ SLEEP_TIME=1
 CLIENT_SEND_INTERVAL_HZ=18
 SEND_BUFFER_SIZE=0
 RECV_BUFFER_SIZE=0
-RACE_OVER_TIME=180
+RACE_OVER_TIME={60 * max(1, int(s['raceOverMinutes']))}
+RACE_EXTRA_LAP={int(bool(s['raceExtraLap']))}
 KICK_QUORUM=85
 VOTING_QUORUM=80
 VOTE_DURATION=20
 BLACKLIST_MODE=1
-FUEL_RATE=100
+FUEL_RATE={int(s['fuelRate'])}
 DAMAGE_MULTIPLIER={int(s['damage'])}
-TYRE_WEAR_RATE=100
+TYRE_WEAR_RATE={int(s['tyreWear'])}
 ALLOWED_TYRES_OUT=2
 ABS_ALLOWED=1
 TC_ALLOWED=1
@@ -224,20 +230,21 @@ RESULT_SCREEN_TIME=30
 MAX_CONTACTS_PER_KM=5
 
 [PRACTICE]
-NAME={'Practice' if race else 'Free Roam'}
-TIME={10 if race else 600}
+NAME={'Free Roam' if s['mode'] == 'Free roam' else 'Practice'}
+TIME={practice_min}
 IS_OPEN=1
 
 [QUALIFY]
 NAME=Qualify
-TIME={int(s['qualifyMinutes'])}
+TIME={max(1, int(s['qualifyMinutes']))}
 IS_OPEN=1
 
 [RACE]
 NAME=Race
-LAPS={int(s['raceLaps'])}
+LAPS={0 if race_min else int(s['raceLaps'])}
+TIME={race_min}
 WAIT_TIME=60
-IS_OPEN=2
+IS_OPEN={1 if s['raceOpenJoin'] else 2}
 
 [DYNAMIC_TRACK]
 SESSION_START=95
@@ -466,9 +473,19 @@ def cmd_cars(s, terms):
     print(f"\n{len(rows)} of {len(idx['cars'])}.  Use:  gridkeeper set cars <id> [<id> ...]")
 
 
+ENDURANCE_KEYS = {"offtrack": "penOffTrack", "carhit": "penCarHit", "wallhit": "penWallHit", "hitspeed": "penMinSpeed",
+                  "break": "breakMinutes", "breakfirst": "breakFirst", "breaklast": "breakLast", "breakpenalty": "breakPenalty",
+                  "fuel": "fuelRate", "tyrewear": "tyreWear", "finishtime": "raceOverMinutes"}
+ENDURANCE_SWITCHES = {"penalties": "penaltyLaps", "hardhits": "penBySpeed", "latejoin": "raceOpenJoin", "extralap": "raceExtraLap"}
+LEMONS = {"mode": "Race weekend", "practiceMinutes": 30, "qualifyMinutes": 15, "raceMinutes": 120, "damage": 20,
+          "raceIncidentLimit": 0, "penaltyLaps": True, "penOffTrack": 1, "penCarHit": 1, "penWallHit": 1, "penMinSpeed": 15, "penBySpeed": True,
+          "breakMinutes": 15, "breakFirst": 30, "breakLast": 30, "breakPenalty": 10,
+          "fuelRate": 100, "tyreWear": 100, "raceOverMinutes": 5, "raceOpenJoin": True, "raceExtraLap": True}
+
+
 def cmd_set(s, args):
     if len(args) < 2:
-        die("usage: gridkeeper set <track|cars|name|password|players|mode|laps|time|weather|damage|limit> <value>")
+        die("usage: gridkeeper set <track|cars|name|password|players|mode|laps|practicetime|qualtime|racetime|time|weather|damage|limit> <value>")
     key, vals = args[0].lower(), args[1:]
     idx = load_index()
     if key == "track":
@@ -486,13 +503,25 @@ def cmd_set(s, args):
     elif key == "name": s["serverName"] = " ".join(vals)
     elif key == "password": s["password"] = "" if vals[0] in ("none", "-", "off") else vals[0]
     elif key in ("players", "maxclients"): s["maxClients"] = int(vals[0])
-    elif key == "laps": s["raceLaps"] = int(vals[0])
+    elif key == "laps": s["raceLaps"] = int(vals[0]); s["raceMinutes"] = 0
+    elif key == "practicetime": s["practiceMinutes"] = max(1, int(vals[0]))
+    elif key == "qualtime": s["qualifyMinutes"] = max(1, int(vals[0]))
+    elif key == "racetime": s["raceMinutes"] = max(0, int(vals[0]))  # 0 = race by laps
     elif key == "damage": s["damage"] = max(0, min(100, int(vals[0])))
+    elif key in ENDURANCE_KEYS: s[ENDURANCE_KEYS[key]] = max(0, int(vals[0]))
+    elif key in ENDURANCE_SWITCHES:
+        if vals[0].lower() not in ("on", "off"): die(f"{key} is on or off")
+        s[ENDURANCE_SWITCHES[key]] = vals[0].lower() == "on"
+    elif key == "preset":
+        if vals[0].lower() != "lemons": die("the only preset is: lemons")
+        s.update(LEMONS)
     elif key == "limit": s["raceIncidentLimit"] = int(vals[0])
     elif key == "weather": s["weather"] = vals[0]
     elif key == "mode":
-        m = {"free": "Free roam", "freeroam": "Free roam", "race": "Race weekend", "weekend": "Race weekend"}.get(vals[0].lower())
-        if not m: die("mode is 'free' or 'race'")
+        m = {"free": "Free roam", "freeroam": "Free roam", "practice": "Practice", "hotlap": "Hotlap",
+             "qual": "Qualifying", "qualify": "Qualifying", "qualifying": "Qualifying",
+             "race": "Race", "weekend": "Race weekend"}.get(vals[0].lower())
+        if not m: die("mode is one of: free, practice, hotlap, qual, race, weekend")
         s["mode"] = m
     elif key == "time":
         t = TIME_ALIASES.get(vals[0].lower())
@@ -500,14 +529,17 @@ def cmd_set(s, args):
         s["timeOfDay"] = t
     else:
         die(f"unknown setting '{key}'")
+    need = s["breakFirst"] + s["breakMinutes"] + s["breakLast"]
+    if s["penaltyLaps"] and s["breakMinutes"] > 0 and s["raceMinutes"] < need:
+        die(f"not saved: the forced break needs a timed race of at least {need} minutes (racetime), or 'set break 0' first")
     save_settings(s)
     apply(s, quiet=key not in ("track", "cars"))
     print("Saved." + ("  Restart to apply:  gridkeeper restart" if pid_alive(SERVER_PID) else ""))
 
 
 def cmd_show(s):
-    for k in ("serverName", "password", "maxClients", "mode", "raceLaps", "timeOfDay", "weather", "damage",
-              "raceIncidentLimit", "track", "layout", "cars", "adminGuids"):
+    for k in ("serverName", "password", "maxClients", "mode", "practiceMinutes", "qualifyMinutes", "raceLaps", "raceMinutes", "timeOfDay", "weather", "damage",
+              "raceIncidentLimit", *ENDURANCE_SWITCHES.values(), *ENDURANCE_KEYS.values(), "track", "layout", "cars", "adminGuids"):
         print(f"{k:<18} {s.get(k)}")
 
 
@@ -520,6 +552,8 @@ def cmd_invite(s):
     cars = [(find_car(idx, c) or {"name": c, "kunos": True}) for c in s["cars"]]
     cl = ", ".join(c["name"] + ("" if c.get("kunos") else " [mod]") for c in cars)
     link = f"acmanager://race/online/join?ip={a}&httpPort={s['httpPort']}" if a else ""
+    board = ("\n4. Live race score in the game: download https://github.com/T3R4Bit/gridkeeper and copy app/leaderboard/GridKeeper"
+             "\n   into assettocorsa/apps/lua. Open GridKeeper Leaderboard from the app bar in the game. Needs Custom Shaders Patch.") if s.get("penaltyLaps") else ""
     print(f"""Join my Assetto Corsa server "{s['serverName']}"!
 
 Address:  {addr}
@@ -531,7 +565,7 @@ FIRST TIME? One-time setup (about 5 minutes):
 1. Install Tailscale: https://tailscale.com/download
    Sign in, then open the share-invite link I send you and accept it.
 2. Install Content Manager: https://acstuff.club/app/
-3. Install anything marked [mod] above.
+3. Install anything marked [mod] above.{board}
 
 TO JOIN:
 - Content Manager > Drive > Online > "+" (Add server) at the bottom
@@ -583,7 +617,7 @@ def main(argv):
         a = join_address(s); print(f"{a}:{s['httpPort']}" if a else "Tailscale is not connected.")
     elif cmd == "invite": cmd_invite(s)
     elif cmd == "logs": cmd_logs(s, rest)
-    elif cmd in ("session", "say", "limit", "kick", "players"):
+    elif cmd in ("session", "say", "limit", "kick", "penalty", "players"):
         if not pid_alive(PLUGIN_PID):
             die("the server isn't running")
         if cmd == "session":
@@ -593,10 +627,12 @@ def main(argv):
         elif cmd == "say": send_plugin(s, " ".join(rest).lstrip("!")); print("Sent.")
         elif cmd == "limit": send_plugin(s, f"!limit {int(rest[0])}"); print("Sent.")
         elif cmd == "kick": send_plugin(s, "!kick " + " ".join(rest)); print("Sent.")
+        elif cmd == "penalty": send_plugin(s, "!penalty " + " ".join(rest)); print("Sent.")
         elif cmd == "players":
             st = plugin_state()
             for p in (st or {}).get("players", []):
-                print(f"{p['car']:>3}  {p['name']:<24} {p['model']:<30} incidents {p['incidents']}  best {p['best'] or '-'}")
+                print(f"{p['car']:>3}  {p['name']:<24} {p['model']:<30} incidents {p['incidents']}  best {p['best'] or '-'}"
+                      + (f"  score {p['laps'] - p['penalty']} ({p['laps']} - {p['penalty']})" if st.get('sessionType') == 3 else ""))
             if not st or not st.get("players"):
                 print("Nobody connected.")
     else:

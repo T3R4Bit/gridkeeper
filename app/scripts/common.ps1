@@ -17,12 +17,12 @@ $TimeOfDayAngles = [ordered]@{
 }
 $Modes = @('Free roam', 'Practice', 'Hotlap', 'Qualifying', 'Race', 'Race weekend')
 $ModeHelp = @{
-    'Free roam'    = 'Free roam: open driving for 10 hours, ignores the practice time.'
-    'Practice'     = 'Practice: repeats practice until an admin switches session.'
-    'Hotlap'       = 'Hotlap: clean laps only, fastest lap is announced, !top shows the leaderboard.'
-    'Qualifying'   = 'Qualifying: repeats qualifying until an admin switches session.'
-    'Race'         = 'Race: practice time is the warm-up once someone joins, then the race.'
-    'Race weekend' = 'Race weekend: practice, then qualifying, then the race, on a timer.'
+    'Free roam'    = 'Open driving for 10 hours. Ignores the practice time.'
+    'Practice'     = 'Practice that repeats until an admin switches session.'
+    'Hotlap'       = 'Clean laps only. Fastest lap is announced, !top lists the best.'
+    'Qualifying'   = 'Qualifying that repeats until an admin switches session.'
+    'Race'         = 'A warm-up once someone joins, then straight to the race.'
+    'Race weekend' = 'Practice, then qualifying, then the race, on a timer.'
 }
 
 # ---------------------------------------------------------------- settings

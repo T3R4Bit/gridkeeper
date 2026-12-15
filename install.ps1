@@ -159,7 +159,8 @@ try {
     Say 'Open it any time from the GridKeeper shortcut on your Desktop.'
     Say ''
     if (($Skip -notcontains 'launch') -and (Confirm 'Open GridKeeper now?' $true)) {
-        Start-Process powershell.exe -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -STA -File `"$panel`""
+        if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe }
+        else { Start-Process powershell.exe -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -STA -File `"$panel`"" }
     }
 } catch {
     Say ''

@@ -8,6 +8,7 @@ function Write-PanelLog([string]$m) {
 }
 trap {
     Write-PanelLog "FATAL: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"
+    if ($script:readyEvent) { [void]$script:readyEvent.Set() }
     try { [void][System.Windows.Forms.MessageBox]::Show("GridKeeper could not start:`n`n$($_.Exception.Message)`n`nDetails: $PanelLog", 'GridKeeper') } catch { }
     break
 }
@@ -127,7 +128,21 @@ function Read-Tail([string]$Path, [int]$MaxBytes = 400000) {
 try {
     $s = Get-Settings
 
-    # ---- loading splash (reading ~500 cars takes a couple of seconds)
+    # ---- started by GridKeeper.exe: it shows the logo until we signal that the window is up
+    $script:readyEvent = $null
+    if ($env:GRIDKEEPER_READY) {
+        try { $script:readyEvent = [System.Threading.EventWaitHandle]::OpenExisting($env:GRIDKEEPER_READY) } catch { }
+        Remove-Item Env:GRIDKEEPER_READY      # not for the server and plugin we start later
+    }
+    # Own taskbar button with the logo instead of PowerShell's. Read as bytes, so the exe stays replaceable.
+    [string]$exePath = Join-Path $Root 'GridKeeper.exe'
+    $script:identity = $null
+    try {
+        $script:identity = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exePath)).GetType('TaskbarIdentity')
+        if ($script:identity) { [void]$script:identity.GetMethod('SetProcess').Invoke($null, @()) }
+    } catch { Write-PanelLog "taskbar identity: $($_.Exception.Message)" }
+
+    # ---- plain loading window when there is no logo screen (reading ~500 cars takes a couple of seconds)
     $splash = New-Object System.Windows.Forms.Form
     $splash.Text = 'GridKeeper'
     $splash.ClientSize = New-Object System.Drawing.Size(300, 60)
@@ -139,7 +154,7 @@ try {
     $sl.AutoSize = $true
     $sl.Location = New-Object System.Drawing.Point(20, 20)
     $splash.Controls.Add($sl)
-    $splash.Show(); $splash.Refresh()
+    if (-not $script:readyEvent) { $splash.Show(); $splash.Refresh() }
 
     $kunos = Get-KunosIds $s.acPath
 
@@ -264,18 +279,71 @@ try {
     $h = Add-Ctl Label 756 10 228 22 '3. Settings'; $h.Font = $bold
     $y = 38
     [void](Add-Ctl Label 756 $y 228 18 'Server name'); $txtName = Add-Ctl TextBox 756 ($y + 18) 228 24 $s.serverName; $y += 50
-    [void](Add-Ctl Label 756 $y 228 18 'Password (leave blank for none)'); $txtPw = Add-Ctl TextBox 756 ($y + 18) 228 24 $s.password; $y += 50
-    [void](Add-Ctl Label 756 $y 228 18 'Max players')
-    $numMax = Add-Ctl NumericUpDown 756 ($y + 18) 80 24; $numMax.Minimum = 1; $numMax.Maximum = 64; $numMax.Value = [Math]::Min(64, [Math]::Max(1, [int]$s.maxClients)); $y += 50
+    [void](Add-Ctl Label 756 $y 136 18 'Password'); $txtPw = Add-Ctl TextBox 756 ($y + 18) 124 24 $s.password
+    [void](Add-Ctl Label 892 $y 100 18 'Max players')
+    $numMax = Add-Ctl NumericUpDown 892 ($y + 18) 80 24; $numMax.Minimum = 1; $numMax.Maximum = 64; $numMax.Value = [Math]::Min(64, [Math]::Max(1, [int]$s.maxClients)); $y += 50
+    # Mode picker: one tile per mode (radio buttons, so Tab and the arrow keys work too).
     [void](Add-Ctl Label 756 $y 228 18 'Mode')
-    $cmbMode = Add-Ctl ComboBox 756 ($y + 18) 228 24; $cmbMode.DropDownStyle = 'DropDownList'
-    foreach ($m in $Modes) { [void]$cmbMode.Items.Add($m) }; $y += 50
-    [void](Add-Ctl Label 756 $y 112 18 'Practice (min)')
+    $pnlMode = Add-Ctl Panel 756 ($y + 18) 228 96
+    $ModeIcons = @{ 'Free roam' = 0xE804; 'Practice' = 0xE72C; 'Hotlap' = 0xE916; 'Qualifying' = 0xE8CB; 'Race' = 0xE7C1; 'Race weekend' = 0xE787 }
+    $script:modeTiles = [ordered]@{}
+    $script:selMode = ''
+    $tileIcon = New-Object System.Drawing.Font('Segoe MDL2 Assets', 12)
+    $tileText = New-Object System.Drawing.Font('Segoe UI', 8)
+    $navy = [System.Drawing.Color]::FromArgb(17, 24, 39)
+    $tileBorder = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(200, 204, 211))
+    $tileFocus = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(0, 103, 192), 2)
+    $tileRed = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(239, 68, 68))
+    $paintTile = {
+        param($sender, $e)
+        $g = $e.Graphics; $w = $sender.Width; $h = $sender.Height
+        $on = $sender.Checked
+        $hover = $sender.ClientRectangle.Contains($sender.PointToClient([System.Windows.Forms.Cursor]::Position))
+        $g.Clear($(if ($on) { $navy } elseif ($hover) { [System.Drawing.Color]::FromArgb(232, 240, 252) } else { [System.Drawing.Color]::White }))
+        $ink = if ($on) { [System.Drawing.Color]::White } else { $navy }
+        $fmt = [System.Windows.Forms.TextFormatFlags]'HorizontalCenter, VerticalCenter, SingleLine, NoPadding'
+        [System.Windows.Forms.TextRenderer]::DrawText($g, $sender.Tag.Icon, $tileIcon, (New-Object System.Drawing.Rectangle(0, 5, $w, 20)), $ink, $fmt)
+        [System.Windows.Forms.TextRenderer]::DrawText($g, $sender.Tag.Label, $tileText, (New-Object System.Drawing.Rectangle(0, 25, $w, 17)), $ink, $fmt)
+        if ($on) { $g.FillRectangle($tileRed, 0, ($h - 3), $w, 3) } else { $g.DrawRectangle($tileBorder, 0, 0, ($w - 1), ($h - 1)) }
+        if ($sender.Focused -and $sender.Tag.Keys) { $g.DrawRectangle($tileFocus, 1, 1, ($w - 2), ($h - 2)) }
+    }
+    $script:parent = $pnlMode
+    $i = 0
+    foreach ($m in $Modes) {
+        $rb = Add-Ctl RadioButton (($i % 3) * 77) ([Math]::Floor($i / 3) * 49) 74 46 $m
+        $rb.Appearance = 'Button'; $rb.FlatStyle = 'Flat'; $rb.FlatAppearance.BorderSize = 0
+        $rb.Cursor = [System.Windows.Forms.Cursors]::Hand
+        $rb.Tag = @{ Mode = $m; Label = ($m -replace '^Race weekend$', 'Weekend'); Icon = [string][char]$ModeIcons[$m]; Keys = $false }
+        $rb.add_Paint($paintTile)
+        $rb.add_KeyUp({ param($sender, $e) $sender.Tag.Keys = $true; $sender.Invalidate() })
+        $rb.add_MouseDown({ param($sender, $e) $sender.Tag.Keys = $false })
+        $rb.add_CheckedChanged({ param($sender, $e) if ($sender.Checked) { $script:selMode = $sender.Tag.Mode; Update-ModeInfo }; $sender.Invalidate() })
+        $script:modeTiles[$m] = $rb; $i++
+    }
+    $script:parent = $pgSetup; $y += 116
+    $lblModeHelp = Add-Ctl Label 756 $y 232 40 ''
+    $lblModeHelp.ForeColor = [System.Drawing.Color]::DimGray; $y += 42
+    function Set-Mode([string]$Mode) {
+        if (-not $script:modeTiles.Contains($Mode)) { $Mode = $Modes[0] }
+        $script:modeTiles[$Mode].Checked = $true
+    }
+    function Update-ModeInfo {
+        # Says what the mode does, and dims the lengths it does not use (they still count if an admin switches session).
+        $m = $script:selMode
+        $lblModeHelp.Text = $ModeHelp[$m]
+        $dark = [System.Drawing.SystemColors]::ControlText
+        $lblPrac.Text = if ($m -eq 'Race') { 'Warm-up (min)' } else { 'Practice (min)' }
+        $numPrac.Enabled = ($m -ne 'Free roam')
+        $lblPrac.ForeColor = if ($m -in 'Free roam', 'Qualifying') { $gray } else { $dark }
+        $lblQual.ForeColor = if ($m -in 'Qualifying', 'Race weekend') { $dark } else { $gray }
+        $lblRaceLen.ForeColor = if ($m -in 'Race', 'Race weekend') { $dark } else { $gray }
+    }
+    $lblPrac = Add-Ctl Label 756 $y 112 18 'Practice (min)'
     $numPrac = Add-Ctl NumericUpDown 756 ($y + 18) 80 24; $numPrac.Minimum = 1; $numPrac.Maximum = 600; $numPrac.Value = [Math]::Min(600, [Math]::Max(1, [int]$s.practiceMinutes))
-    [void](Add-Ctl Label 872 $y 112 18 'Qualify (min)')
+    $lblQual = Add-Ctl Label 872 $y 112 18 'Qualify (min)'
     $numQual = Add-Ctl NumericUpDown 872 ($y + 18) 80 24; $numQual.Minimum = 1; $numQual.Maximum = 600; $numQual.Value = [Math]::Min(600, [Math]::Max(1, [int]$s.qualifyMinutes)); $y += 50
     $cmbRaceBy = Add-Ctl ComboBox 756 ($y + 18) 108 24; $cmbRaceBy.DropDownStyle = 'DropDownList'
-    [void](Add-Ctl Label 756 $y 228 18 'Race length')
+    $lblRaceLen = Add-Ctl Label 756 $y 228 18 'Race length'
     [void]$cmbRaceBy.Items.Add('Laps'); [void]$cmbRaceBy.Items.Add('Minutes')
     $numRace = Add-Ctl NumericUpDown 872 ($y + 18) 80 24; $numRace.Minimum = 1; $numRace.Maximum = 600; $y += 50
     if ([int]$s.raceMinutes -gt 0) { $cmbRaceBy.SelectedIndex = 1; $numRace.Value = [Math]::Min(600, [int]$s.raceMinutes) }
@@ -291,19 +359,16 @@ try {
     [void](Add-Ctl Label 872 $y 112 18 'Incident limit')
     $numInc = Add-Ctl NumericUpDown 872 ($y + 18) 80 24; $numInc.Minimum = 0; $numInc.Maximum = 99; $numInc.Value = [Math]::Min(99, [Math]::Max(0, [int]$s.raceIncidentLimit)); $y += 46
 
-    $cmbMode.SelectedItem = $s.mode; if ($cmbMode.SelectedIndex -lt 0) { $cmbMode.SelectedIndex = 0 }
+    Set-Mode ([string]$s.mode)
     $cmbTime.SelectedItem = $s.timeOfDay; if ($cmbTime.SelectedIndex -lt 0) { $cmbTime.SelectedIndex = 2 }
     $cmbWeather.SelectedItem = $s.weather; if ($cmbWeather.SelectedIndex -lt 0) { $cmbWeather.SelectedIndex = 0 }
 
-    $lblHint = Add-Ctl Label 756 ($y + 4) 228 56 '0 = off. Weathers named sol_... need the Sol mod on every PC.'
+    $lblHint = Add-Ctl Label 756 ($y + 3) 228 20 '0 = off'
     $lblHint.ForeColor = $gray
 
     $chkStock = Add-Ctl CheckBox 8 560 600 22 'Only show stock (Kunos) content, so friends won''t need any mods'
     $lblSetupNote = Add-Ctl Label 8 590 490 22 'If the server is running, Save asks before restarting it.'
     $lblSetupNote.ForeColor = $gray
-    $showModeHelp = { $lblSetupNote.Text = $ModeHelp[[string]$cmbMode.SelectedItem]; $numPrac.Enabled = ([string]$cmbMode.SelectedItem -ne 'Free roam') }
-    $cmbMode.add_SelectedIndexChanged($showModeHelp)
-    & $showModeHelp
     # ---- Endurance / Lemons window. Values wait in $script:endu until Save.
     $script:endu = @{}
     foreach ($k in 'penaltyLaps', 'penOffTrack', 'penCarHit', 'penWallHit', 'penMinSpeed', 'penBySpeed', 'breakMinutes', 'breakFirst', 'breakLast', 'breakPenalty', 'fuelRate', 'tyreWear', 'raceOverMinutes', 'raceOpenJoin', 'raceExtraLap') { $script:endu[$k] = $s[$k] }
@@ -357,7 +422,7 @@ try {
         }
         if ($script:enduPreset) {
             # The preset also sets the matching fields on this tab.
-            $cmbMode.SelectedItem = 'Race weekend'; $numPrac.Value = 30; $numQual.Value = 15
+            Set-Mode 'Race weekend'; $numPrac.Value = 30; $numQual.Value = 15
             $cmbRaceBy.SelectedIndex = 1; $numRace.Value = 120; $numDmg.Value = 20; $numInc.Value = 0
         }
         $lblSetupNote.Text = 'Endurance settings ready. Press Save to apply them.'
@@ -506,6 +571,9 @@ try {
     $btnCarHelp.add_Click({ [void](Show-Msg $SearchHelp) })
     $tip = New-Object System.Windows.Forms.ToolTip
     $tip.SetToolTip($trackSearch, 'Try: tag:drift   country:japan   pits>=20   length>5   mod:no   (click ? for more)')
+    $tip.SetToolTip($txtPw, 'Leave blank for no password')
+    $tip.SetToolTip($cmbWeather, 'Weathers named sol_... need the Sol mod on every PC')
+    foreach ($m in $Modes) { $tip.SetToolTip($script:modeTiles[$m], "$($m): $($ModeHelp[$m])") }
     $tip.SetToolTip($carSearch, 'Try: brand:bmw   class:drift   bhp>300   weight<1100   tag:rwd   -tag:traffic   (click ? for more)')
 
     # =================================================================== SERVER TAB
@@ -1001,7 +1069,7 @@ try {
             $cur.serverName = $name
             $cur.password = $txtPw.Text.Trim()
             $cur.maxClients = [int]$numMax.Value
-            $cur.mode = [string]$cmbMode.SelectedItem
+            $cur.mode = $script:selMode
             $cur.practiceMinutes = [int]$numPrac.Value
             $cur.qualifyMinutes = [int]$numQual.Value
             if ($cmbRaceBy.SelectedIndex -eq 1) { $cur.raceMinutes = [int]$numRace.Value }
@@ -1015,7 +1083,7 @@ try {
             $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
             $r = Invoke-ApplySettings $cur
             Save-Settings $cur
-            & $showModeHelp
+            $lblSetupNote.Text = 'If the server is running, Save asks before restarting it.'
             $form.Cursor = [System.Windows.Forms.Cursors]::Default
             $numLiveLimit.Value = [Math]::Min(99, [int]$cur.raceIncidentLimit)
 
@@ -1063,6 +1131,7 @@ try {
         # Launched from a hidden PowerShell, Windows may not give us focus: pop to the front once.
         $form.TopMost = $true; $form.Activate(); $form.BringToFront(); $form.TopMost = $false
         Write-PanelLog 'window shown'
+        if ($script:readyEvent) { [void]$script:readyEvent.Set() }
         if ($trackList.SelectedIndex -ge 0) { $trackList.TopIndex = [Math]::Max(0, $trackList.SelectedIndex - 5) }
         # First run / something missing: open on the setup guide instead of the Server tab.
         $fwOk = (Get-HostChecks (Get-Settings)).FirewallReady
@@ -1070,8 +1139,12 @@ try {
         $timer.Start()
     })
     $form.Add_FormClosed({ $timer.Stop() })
+    if ($script:identity) {
+        try { [void]$script:identity.GetMethod('SetWindow').Invoke($null, @($form.Handle, [string]$exePath)) } catch { Write-PanelLog "taskbar identity: $($_.Exception.Message)" }
+    }
     [void]$form.ShowDialog()
 } catch {
     Write-PanelLog "ERROR: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"
+    if ($script:readyEvent) { [void]$script:readyEvent.Set() }
     [void](Show-Msg "Something went wrong:`n`n$($_.Exception.Message)" 'Error')
 }

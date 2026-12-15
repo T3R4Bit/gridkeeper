@@ -90,7 +90,7 @@ It's optional: players without it still have `!standings`.
 
 ## Command line (Windows)
 
-Double-click `GridKeeper.exe` for the panel (the installer builds it on your PC from `launcher/GridKeeper.cs`). `GridKeeper.bat` does the same, and with an option it runs without the window:
+Double-click `GridKeeper.exe` for the panel (the installer builds it on your PC from `launcher/GridKeeper.cs`). `GridKeeper.bat` rebuilds the exe and then opens it, and with an option it runs without the window:
 
 ```
 GridKeeper.bat start | stop | restart | status | copy | invite | console
